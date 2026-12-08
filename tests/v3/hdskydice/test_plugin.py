@@ -331,7 +331,7 @@ def test_plugin_metadata_and_form(monkeypatch, tmp_path):
     monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
     plugin = hdskydice.HdskyDice()
 
-    assert plugin.plugin_version == "1.1.0"
+    assert plugin.plugin_version == "1.1.1"
     assert hdskydice.CONFIG_DEFAULTS["live_trading"] is False
 
     form, defaults = plugin.get_form()
@@ -474,16 +474,17 @@ def test_api_import_seed_reports_missing_and_expected_path(monkeypatch, tmp_path
         result = plugin.api_import_seed()
         assert result["success"] is False
         assert str(tmp_path / "hdsky_draws_raw.jsonl") in result["message"]
-        assert result["seed"]["expected"].endswith("hdsky_draws_raw.jsonl")
+        assert result["data"]["seed"]["expected"].endswith("hdsky_draws_raw.jsonl")
 
         # 放好文件后不重启也能导入，重复导入按期号合并
         _write_seed(tmp_path / "hdsky_draws_raw.jsonl", count=2)
         first = plugin.api_import_seed()
-        assert first["success"] is True and first["imported"] == 2 and first["total"] == 2
+        assert first["success"] is True
+        assert first["data"]["imported"] == 2 and first["data"]["total"] == 2
 
         again = plugin.api_import_seed()
         assert again["success"] is True
-        assert again["imported"] == 0 and again["total"] == 2
+        assert again["data"]["imported"] == 0 and again["data"]["total"] == 2
     finally:
         plugin.stop_service()
 
@@ -496,7 +497,7 @@ def test_api_import_seed_with_explicit_path(monkeypatch, tmp_path):
     try:
         result = plugin.api_import_seed(path=str(seed))
         assert result["success"] is True
-        assert result["imported"] == 3
+        assert result["data"]["imported"] == 3
         assert plugin._seed_info()["path"] == str(seed)
 
         missing = plugin.api_import_seed(path=str(tmp_path / "nope.jsonl"))
@@ -717,6 +718,44 @@ def test_page_round_card_shows_site_source(monkeypatch, tmp_path):
         page = plugin.get_page()
         text = page[1]["content"][1]["text"]
         assert "站点管理" in text and "天空" in text
-        assert plugin.api_state()["auth"]["has_cookie"] is True
+        assert plugin.api_state()["data"]["auth"]["has_cookie"] is True
+    finally:
+        plugin.stop_service()
+
+
+def test_all_api_endpoints_return_strict_envelope(monkeypatch, tmp_path):
+    """get_page() 的按钮由宿主 PageRender 调用，必须是 success/message/data 三字段。
+
+    多一个字段（比如把 seed 放顶层）少一个字段，宿主都会判为「服务器返回了无效响应」。
+    """
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False})
+    try:
+        calls = {
+            "/state": plugin.api_state,
+            "/history": plugin.api_history,
+            "/refresh": plugin.api_refresh,
+            "/check_cookie": plugin.api_check_cookie,
+            "/bet": lambda: plugin.api_bet("大", "1000"),
+            "/queue_start": plugin.api_queue_start,
+            "/queue_stop": plugin.api_queue_stop,
+            "/queue_resume": plugin.api_queue_resume,
+            "/queue_finish": plugin.api_queue_finish,
+            "/import_seed": plugin.api_import_seed,
+        }
+        for path, call in calls.items():
+            payload = call()
+            assert isinstance(payload, dict), path
+            assert set(payload) == {"success", "message", "data"}, f"{path} 顶层字段是 {set(payload)}"
+            assert isinstance(payload["success"], bool), path
+            assert isinstance(payload["message"], str), path
+            assert isinstance(payload["data"], dict), path
+
+        # 每个注册的路由都要声明 response_model，否则 OpenAPI 里查不到结构
+        registered = {route["path"]: route for route in plugin.get_api()}
+        assert set(registered) == set(calls)
+        for path, route in registered.items():
+            assert route.get("response_model") is not None, f"{path} 缺少 response_model"
     finally:
         plugin.stop_service()

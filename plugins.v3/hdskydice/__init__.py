@@ -24,6 +24,16 @@ from app.sdk.events import Event, eventmanager
 from app.sdk.logging import logger
 from app.sdk.plugin import _PluginBase
 
+try:  # 宿主统一响应模型
+    from app import schemas as _host_schemas
+except Exception:  # noqa: BLE001 - 单测等无宿主环境下退回普通字典
+    _host_schemas = None
+
+# get_page() 里的按钮由宿主 PageRender 发起请求，它严格校验
+# success / message / data 三字段 envelope；多一个字段、少一个字段都算无效响应。
+API_RESPONSE = getattr(_host_schemas, "Response", None) if _host_schemas else None
+API_RESPONSE_MODEL = API_RESPONSE if API_RESPONSE is not None else dict
+
 from . import analytics
 from .client import OPTIONS, TIME_FMT, HdskyClient, Topic, parse_draw_time
 from .engine import BetQueue, Monitor, place_bet
@@ -124,6 +134,18 @@ def _pct(value: Any) -> str:
         return "-"
 
 
+def _envelope(success: bool, message: str = "", data: Optional[dict] = None) -> Any:
+    """构造宿主三字段 envelope：业务数据一律放 data，message 必须是字符串。"""
+    payload: dict[str, Any] = {
+        "success": bool(success),
+        "message": str(message or ""),
+        "data": {} if data is None else data,
+    }
+    if API_RESPONSE is not None:
+        return API_RESPONSE(**payload)
+    return payload
+
+
 class HdskyDice(_PluginBase):
     """HDSky 掷骰子：抓开奖、做统计、按策略自动下注。"""
 
@@ -133,7 +155,7 @@ class HdskyDice(_PluginBase):
         "支持固定/递增/倍注的自动下注队列与收益结算。默认模拟模式。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.1.1"
     plugin_label = "站点,下注,统计"
     plugin_author = "CruiseYu"
     author_url = "https://github.com/CruiseYuGH"
@@ -668,6 +690,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "当前轮次、统计与队列状态",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/history",
@@ -675,6 +698,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "最近开奖流水",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/refresh",
@@ -682,6 +706,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "立即抓取一次",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/check_cookie",
@@ -689,6 +714,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "检测 Cookie 登录态",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/bet",
@@ -696,6 +722,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "手动下注",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/queue_start",
@@ -703,6 +730,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "按配置启动下注队列",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/queue_stop",
@@ -710,6 +738,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "停止队列",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/queue_resume",
@@ -717,6 +746,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "继续队列",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/import_seed",
@@ -724,6 +754,7 @@ class HdskyDice(_PluginBase):
                 "methods": ["POST"],
                 "auth": "bear",
                 "summary": "导入历史开奖 jsonl（可指定路径，留空自动扫描）",
+                "response_model": API_RESPONSE_MODEL,
             },
             {
                 "path": "/queue_finish",
@@ -731,13 +762,15 @@ class HdskyDice(_PluginBase):
                 "methods": ["GET"],
                 "auth": "bear",
                 "summary": "结束队列",
+                "response_model": API_RESPONSE_MODEL,
             },
         ]
 
-    def api_state(self) -> dict:
+    def api_state(self) -> Any:
+        """轮次、队列、统计、收益、历史数据与凭证来源，全部放在 data 里。"""
         window = self._stat_window()
         draws = self._draws(max(window, 500))
-        return {
+        data = {
             "round": self._snapshot(),
             "queue": self._queue_snapshot(),
             "stats": analytics.compute_stats(draws, window, self._store.count_draws() if self._store else 0),
@@ -746,6 +779,7 @@ class HdskyDice(_PluginBase):
             "seed": self._seed_info(),
             "auth": self._auth_info(),
         }
+        return _envelope(True, "", data)
 
     def _seed_info(self) -> dict:
         """历史数据状态：已导入就用实际路径，否则给出应当放进来的路径。"""
@@ -756,31 +790,38 @@ class HdskyDice(_PluginBase):
         report["total"] = self._store.count_draws() if self._store else 0
         return report
 
-    def api_import_seed(self, path: str = "", force: bool = True) -> dict:
+    def api_import_seed(self, path: str = "", force: bool = True) -> Any:
         """导入历史开奖 jsonl：不传 path 时自动扫描候选位置，已导入过的按期号合并去重。"""
         result = self._import_seed(path=path or None, force=force)
-        return {
-            "success": bool(result.get("ok")),
-            "message": str(result.get("message") or ""),
-            "imported": result.get("imported", 0),
-            "total": result.get("total", 0),
-            "seed": self._seed_info(),
-        }
+        return _envelope(
+            bool(result.get("ok")),
+            str(result.get("message") or ""),
+            {
+                "imported": result.get("imported", 0),
+                "total": result.get("total", 0),
+                "seed": self._seed_info(),
+            },
+        )
 
-    def api_history(self, limit: int = 50) -> dict:
-        return {"history": self._draws(max(1, min(500, limit)))}
+    def api_history(self, limit: int = 50) -> Any:
+        rows = self._draws(max(1, min(500, limit)))
+        return _envelope(True, "", {"history": rows})
 
-    def api_refresh(self) -> dict:
+    def api_refresh(self) -> Any:
         if self._monitor is None:
-            return {"success": False, "message": "插件未启用"}
+            return _envelope(False, "插件未启用")
         # 站点管理里的 Cookie 更新后，点刷新即重新读取
         self._refresh_auth()
         self._monitor.trigger()
-        return {"success": True, "message": "已触发刷新，稍后重新打开页面查看", "auth": self._auth_info()}
+        return _envelope(
+            True,
+            "已触发刷新，稍后重新打开页面查看",
+            {"auth": self._auth_info(), "round": self._snapshot()},
+        )
 
-    def api_check_cookie(self) -> dict:
+    def api_check_cookie(self) -> Any:
         if self._monitor is None:
-            return {"success": False, "message": "插件未启用"}
+            return _envelope(False, "插件未启用")
         self._refresh_auth()
         client: HdskyClient = self._monitor.client_for()
         result = client.check_login()
@@ -790,10 +831,15 @@ class HdskyDice(_PluginBase):
             message = f"{message}；请到站点管理更新「{auth.get('site_name')}」的 Cookie"
         if self._store is not None:
             self._store.log("info" if result.get("ok") else "error", f"Cookie 检测：{message}")
-        return {"success": bool(result.get("ok")), "message": message, "auth": auth}
+        return _envelope(bool(result.get("ok")), message, {"auth": auth, "ok": bool(result.get("ok"))})
 
-    def api_bet(self, option: str = "", amount: str = "") -> dict:
-        return self._place_manual_bet(option, amount)
+    def api_bet(self, option: str = "", amount: str = "") -> Any:
+        result = self._place_manual_bet(option, amount)
+        return _envelope(
+            bool(result.get("success")),
+            str(result.get("message") or ""),
+            {"status": result.get("status"), "auth": self._auth_info()},
+        )
 
     def _place_manual_bet(self, option: str, amount: str, confirm: bool = False) -> dict:
         """手动下注统一入口；实盘需要 confirm。"""
@@ -825,9 +871,9 @@ class HdskyDice(_PluginBase):
             "status": result.get("status"),
         }
 
-    def api_queue_start(self) -> dict:
+    def api_queue_start(self) -> Any:
         if self._queue is None:
-            return {"success": False, "message": "插件未启用"}
+            return _envelope(False, "插件未启用")
         try:
             options = self._parse_options(str(self._config.get("bet_options") or ""))
             snapshot = self._queue.start_task(
@@ -841,37 +887,37 @@ class HdskyDice(_PluginBase):
                 stop_on_win=_to_bool(self._config.get("bet_stop_on_win"), True),
             )
         except Exception as error:  # noqa: BLE001 - 参数问题统一回显
-            return {"success": False, "message": str(error)}
+            return _envelope(False, str(error))
 
-        return {
-            "success": True,
-            "message": (
+        return _envelope(
+            True,
+            (
                 f"已启动：{snapshot['strategy_text']} · {snapshot['rounds_total']} 轮 · "
                 f"{len(snapshot['options'])} 条/轮 · {'实盘' if snapshot['live'] else '模拟'}"
             ),
-            "queue": snapshot,
-        }
+            {"queue": snapshot},
+        )
 
-    def api_queue_stop(self) -> dict:
+    def api_queue_stop(self) -> Any:
         if self._queue is None:
-            return {"success": False, "message": "插件未启用"}
+            return _envelope(False, "插件未启用")
         self._queue.stop_task()
-        return {"success": True, "message": "已停止，未发送的条目已取消"}
+        return _envelope(True, "已停止，未发送的条目已取消", {"queue": self._queue_snapshot()})
 
-    def api_queue_resume(self) -> dict:
+    def api_queue_resume(self) -> Any:
         if self._queue is None:
-            return {"success": False, "message": "插件未启用"}
+            return _envelope(False, "插件未启用")
         try:
             self._queue.resume_task()
         except Exception as error:  # noqa: BLE001
-            return {"success": False, "message": str(error)}
-        return {"success": True, "message": "已继续"}
+            return _envelope(False, str(error))
+        return _envelope(True, "已继续", {"queue": self._queue_snapshot()})
 
-    def api_queue_finish(self) -> dict:
+    def api_queue_finish(self) -> Any:
         if self._queue is None:
-            return {"success": False, "message": "插件未启用"}
+            return _envelope(False, "插件未启用")
         self._queue.reset_task()
-        return {"success": True, "message": "已结束当前任务"}
+        return _envelope(True, "已结束当前任务", {"queue": self._queue_snapshot()})
 
     @staticmethod
     def _parse_options(text: str) -> list[dict]:

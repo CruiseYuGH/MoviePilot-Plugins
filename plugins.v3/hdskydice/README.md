@@ -97,6 +97,16 @@ MoviePilot 的配置根目录在容器里就是 `/config`，所以宿主机上�
 | GET | `plugin/HdskyDice/queue_resume` | 继续 |
 | GET | `plugin/HdskyDice/queue_finish` | 结束 |
 
+所有接口统一返回宿主三段式响应，业务数据放在 `data` 里：
+
+```json
+{ "success": true, "message": "", "data": { } }
+```
+
+第三方调用时先看 HTTP 状态，再判 `success`，业务字段一律从 `data` 取。
+详情页按钮由宿主 `PageRender` 调用，缺字段或多字段都会被判为「无效响应」，
+改接口时不要往顶层加东西。
+
 ## 数据
 
 全部落在插件数据目录，不碰宿主数据库：
