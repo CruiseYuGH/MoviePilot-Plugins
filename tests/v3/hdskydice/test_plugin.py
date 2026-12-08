@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import sys
+import types
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -12,6 +14,7 @@ import hdskydice
 from hdskydice import analytics
 from hdskydice.client import (
     Topic,
+    HdskyClient,
     build_body,
     parse_list_page,
     parse_title,
@@ -328,7 +331,7 @@ def test_plugin_metadata_and_form(monkeypatch, tmp_path):
     monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
     plugin = hdskydice.HdskyDice()
 
-    assert plugin.plugin_version == "1.0.1"
+    assert plugin.plugin_version == "1.1.0"
     assert hdskydice.CONFIG_DEFAULTS["live_trading"] is False
 
     form, defaults = plugin.get_form()
@@ -513,5 +516,207 @@ def test_page_shows_seed_path_without_cookie(monkeypatch, tmp_path):
         text = page[1]["content"][1]["content"][0]["text"]
         assert "未导入" in text
         assert str(tmp_path / "hdsky_draws_raw.jsonl") in text
+    finally:
+        plugin.stop_service()
+
+
+# ---------------- 站点凭证 ----------------
+
+def _fake_site(**kwargs):
+    base = {
+        "id": 3,
+        "name": "天空",
+        "domain": "hdsky.me",
+        "url": "https://hdsky.me",
+        "cookie": "c_secure=abc; uid=1",
+        "ua": "UA-FROM-SITE",
+        "proxy": True,
+    }
+    base.update(kwargs)
+    return types.SimpleNamespace(**base)
+
+
+def _install_site_stub(monkeypatch, sites, proxy=None) -> None:
+    """桩掉站点管理与宿主配置，验证凭证解析逻辑。"""
+    app_db = types.ModuleType("app.db")
+    app_db.__path__ = []  # type: ignore[attr-defined]
+    oper = types.ModuleType("app.db.oper")
+    oper.__path__ = []  # type: ignore[attr-defined]
+    site_module = types.ModuleType("app.db.oper.site")
+
+    class _SiteOper:
+        def list_order_by_pri(self):
+            return list(sites)
+
+    site_module.SiteOper = _SiteOper
+    sdk_config = types.ModuleType("app.sdk.config")
+    sdk_config.settings = types.SimpleNamespace(PROXY=proxy)
+
+    monkeypatch.setitem(sys.modules, "app.db", app_db)
+    monkeypatch.setitem(sys.modules, "app.db.oper", oper)
+    monkeypatch.setitem(sys.modules, "app.db.oper.site", site_module)
+    monkeypatch.setitem(sys.modules, "app.sdk.config", sdk_config)
+
+
+def test_auth_reads_cookie_ua_proxy_from_site(monkeypatch, tmp_path):
+    _install_site_stub(monkeypatch, [_fake_site()], proxy={"http": "http://p:7890", "https": "http://p:7890"})
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False})
+    try:
+        auth = plugin._auth
+        assert auth["cookie"] == "c_secure=abc; uid=1"
+        assert auth["ua"] == "UA-FROM-SITE"
+        assert auth["proxy"] == "http://p:7890"
+        assert auth["base_url"] == "https://hdsky.me"
+        assert "天空" in auth["source"]
+        assert plugin._engine_config["ua"] == "UA-FROM-SITE"
+    finally:
+        plugin.stop_service()
+
+
+def test_auth_prefers_selected_site_id(monkeypatch, tmp_path):
+    sites = [
+        _fake_site(id=1, name="天空", domain="hdsky.me", cookie="first=1"),
+        _fake_site(id=9, name="天空备份", domain="hdsky.me", cookie="second=2"),
+    ]
+    _install_site_stub(monkeypatch, sites)
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False, "site_id": 9})
+    try:
+        assert plugin._auth["cookie"] == "second=2"
+        assert plugin._auth["site_id"] == 9
+    finally:
+        plugin.stop_service()
+
+
+def test_auth_falls_back_to_manual_cookie_when_site_has_none(monkeypatch, tmp_path):
+    _install_site_stub(monkeypatch, [_fake_site(cookie="")])
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False, "cookie": "manual=1"})
+    try:
+        assert plugin._auth["cookie"] == "manual=1"
+        assert "回退" in plugin._auth["note"]
+    finally:
+        plugin.stop_service()
+
+
+def test_auth_uses_manual_when_site_reading_disabled(monkeypatch, tmp_path):
+    _install_site_stub(monkeypatch, [_fake_site()])
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin(
+        {"enabled": False, "use_site": False, "cookie": "manual=2", "proxy": "http://manual:8080"}
+    )
+    try:
+        assert plugin._auth["cookie"] == "manual=2"
+        assert plugin._auth["source"] == "手动配置"
+        assert plugin._auth["proxy"] == "http://manual:8080"
+        assert plugin._auth["ua"] == ""
+    finally:
+        plugin.stop_service()
+
+
+def test_auth_keeps_manual_proxy_when_site_proxy_off(monkeypatch, tmp_path):
+    _install_site_stub(monkeypatch, [_fake_site(proxy=False)], proxy={"https": "http://host:7890"})
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False, "proxy": "http://manual:8080"})
+    try:
+        assert plugin._auth["proxy"] == "http://manual:8080"
+    finally:
+        plugin.stop_service()
+
+
+def test_auth_without_site_management_module(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False, "cookie": "manual=3"})
+    try:
+        assert plugin._auth["cookie"] == "manual=3"
+        assert "站点管理" in plugin._auth["note"]
+    finally:
+        plugin.stop_service()
+
+
+def test_form_lists_sites_with_hdsky_first(monkeypatch, tmp_path):
+    sites = [
+        _fake_site(id=1, name="某站", domain="other.example", cookie="x"),
+        _fake_site(id=2, name="天空", domain="hdsky.me", cookie="y"),
+    ]
+    _install_site_stub(monkeypatch, sites)
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    form, defaults = plugin.get_form()
+    payload = json.dumps(form, ensure_ascii=False)
+
+    assert '"model": "site_id"' in payload
+    assert defaults["use_site"] is True
+    items = plugin._site_items()
+    assert items[0]["value"] == 2
+    assert items[0]["title"].startswith("天空")
+    assert {item["value"] for item in items} == {1, 2}
+
+
+def test_client_uses_site_ua_and_base_url():
+    client = HdskyClient(
+        cookie="c=1",
+        ua="UA-SITE",
+        base_url="https://mirror.hdsky.me/",
+    )
+    try:
+        headers = client._headers()
+        assert headers["User-Agent"] == "UA-SITE"
+        assert headers["Cookie"] == "c=1"
+        assert client.list_url == "https://mirror.hdsky.me/forums.php?action=viewforum&forumid=71"
+        assert "topicid=42" in client.topic_url(42)
+    finally:
+        client.close()
+
+    default_client = HdskyClient(cookie="c=1")
+    try:
+        assert default_client.base_url == "https://hdsky.me"
+        assert default_client._headers()["User-Agent"].startswith("Mozilla/5.0")
+    finally:
+        default_client.close()
+
+
+def test_refresh_auth_picks_up_new_site_cookie(monkeypatch, tmp_path):
+    site = _fake_site(cookie="old=1")
+    _install_site_stub(monkeypatch, [site])
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False})
+    try:
+        assert plugin._auth["cookie"] == "old=1"
+
+        site.cookie = "new=2"
+        plugin._refresh_auth()
+        assert plugin._auth["cookie"] == "new=2"
+        assert plugin._engine_config["cookie"] == "new=2"
+    finally:
+        plugin.stop_service()
+
+
+def test_page_round_card_shows_site_source(monkeypatch, tmp_path):
+    _install_site_stub(monkeypatch, [_fake_site(proxy=False)])
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": True})
+    try:
+        page = plugin.get_page()
+        text = page[1]["content"][1]["text"]
+        assert "站点管理" in text and "天空" in text
+        assert plugin.api_state()["auth"]["has_cookie"] is True
     finally:
         plugin.stop_service()

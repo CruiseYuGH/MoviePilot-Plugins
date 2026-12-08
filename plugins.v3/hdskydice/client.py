@@ -243,15 +243,30 @@ class HdskyClient:
         timeout: float = 25.0,
         min_interval: float = 1.0,
         proxy: Optional[str] = None,
+        ua: Optional[str] = None,
+        base_url: Optional[str] = None,
     ) -> None:
         self.cookie = cookie or ""
         self.timeout = timeout
         self.min_interval = max(0.0, min_interval)
         self.proxy = (proxy or "").strip() or None
-        self.user_agent = DEFAULT_UA
+        # UA 与站点地址可由站点管理提供，留空则用内置默认值
+        self.user_agent = (ua or "").strip() or DEFAULT_UA
+        self.base_url = ((base_url or "").strip() or BASE_URL).rstrip("/")
         self._lock = threading.Lock()
         self._client = None
         self._client_key: Optional[tuple] = None
+
+    @property
+    def list_url(self) -> str:
+        return f"{self.base_url}/forums.php?action=viewforum&forumid=71"
+
+    @property
+    def post_url(self) -> str:
+        return f"{self.base_url}/forums.php?action=post"
+
+    def topic_url(self, topicid: int) -> str:
+        return f"{self.base_url}/forums.php?action=viewtopic&forumid=71&topicid={topicid}"
 
     # ---------------- 基础请求 ----------------
 
@@ -260,7 +275,7 @@ class HdskyClient:
             "User-Agent": self.user_agent,
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
-            "Referer": referer or LIST_URL,
+            "Referer": referer or self.list_url,
         }
         if self.cookie:
             headers["Cookie"] = self.cookie
@@ -333,7 +348,7 @@ class HdskyClient:
     # ---------------- 业务接口 ----------------
 
     def fetch_list(self, page: int = 0) -> list[Topic]:
-        url = f"{LIST_URL}&page={page}"
+        url = f"{self.list_url}&page={page}"
         status, html = self._request(url)
         if status != 200:
             raise HdskyError(f"列表页返回 HTTP {status}")
@@ -342,17 +357,17 @@ class HdskyClient:
         return parse_list_page(html)
 
     def fetch_topic(self, topicid: int) -> Topic:
-        status, html = self._request(TOPIC_URL.format(topicid=topicid))
+        status, html = self._request(self.topic_url(topicid))
         if status != 200:
             raise HdskyError(f"主题页返回 HTTP {status}")
         return parse_topic_page(html, topicid)
 
     def reply(self, topicid: int, body: str) -> dict:
         """回帖下注，body 形如 `大 1000`。"""
-        referer = TOPIC_URL.format(topicid=topicid)
+        referer = self.topic_url(topicid)
         try:
             status, html = self._request(
-                POST_URL,
+                self.post_url,
                 data={"id": str(topicid), "type": "reply", "body": body},
                 referer=referer,
             )
@@ -377,7 +392,7 @@ class HdskyClient:
 
     def check_login(self) -> dict:
         try:
-            status, html = self._request(LIST_URL)
+            status, html = self._request(self.list_url)
         except HdskyError as error:
             return {"ok": False, "message": str(error)}
         if status != 200:

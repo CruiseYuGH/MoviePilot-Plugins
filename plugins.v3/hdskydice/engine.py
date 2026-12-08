@@ -183,12 +183,20 @@ class Monitor(threading.Thread):
     def _get_client(self, config: dict) -> HdskyClient:
         cookie = str(config.get("cookie") or "")
         proxy = str(config.get("proxy") or "")
-        key = (cookie, proxy)
+        ua = str(config.get("ua") or "")
+        base_url = str(config.get("base_url") or "")
+        key = (cookie, proxy, ua, base_url)
         with self._lock:
             if self._client is None or self._client_key != key:
                 if self._client is not None:
                     self._client.close()
-                self._client = HdskyClient(cookie=cookie, proxy=proxy or None, min_interval=1.0)
+                self._client = HdskyClient(
+                    cookie=cookie,
+                    proxy=proxy or None,
+                    min_interval=1.0,
+                    ua=ua,
+                    base_url=base_url,
+                )
                 self._client_key = key
             return self._client
 

@@ -37,6 +37,9 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "dashboard": True,
     "notify": True,
     "live_trading": False,
+    # 站点凭证
+    "use_site": True,
+    "site_id": "",
     # 连接
     "cookie": "",
     "proxy": "",
@@ -130,7 +133,7 @@ class HdskyDice(_PluginBase):
         "支持固定/递增/倍注的自动下注队列与收益结算。默认模拟模式。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.1"
+    plugin_version = "1.1.0"
     plugin_label = "站点,下注,统计"
     plugin_author = "CruiseYu"
     author_url = "https://github.com/CruiseYuGH"
@@ -144,6 +147,8 @@ class HdskyDice(_PluginBase):
     _monitor: Optional[Monitor] = None
     _queue: Optional[BetQueue] = None
     _engine_config: dict[str, Any] = {}
+    # 本次运行使用的 Cookie / UA / 代理 / 站点地址
+    _auth: dict[str, Any] = {}
     # 最近一次历史数据导入的结果，详情页据此显示文件来源
     _seed_report: dict[str, Any] = {}
 
@@ -164,10 +169,15 @@ class HdskyDice(_PluginBase):
         self._seed_report = {}
         self._import_seed()
 
+        # 凭证优先从站点管理读取，取不到才用手动配置的 Cookie
+        self._auth = self._resolve_auth()
+
         # 引擎侧只关心运行期参数，表单里的展示项不传
         self._engine_config = {
-            "cookie": str(self._config.get("cookie") or "").strip(),
-            "proxy": str(self._config.get("proxy") or "").strip(),
+            "cookie": self._auth.get("cookie") or "",
+            "proxy": self._auth.get("proxy") or "",
+            "ua": self._auth.get("ua") or "",
+            "base_url": self._auth.get("base_url") or "",
             "poll_seconds": _to_int(self._config.get("poll_seconds"), 30, 10, 600),
             "draw_delay_seconds": _to_int(self._config.get("draw_delay_seconds"), 30, 0, 600),
             "bet_interval_seconds": _to_int(self._config.get("bet_interval_seconds"), 30, 5, 600),
@@ -187,6 +197,8 @@ class HdskyDice(_PluginBase):
         logger.info(
             f"HDSky 掷骰子：已启动（轮询 {self._engine_config['poll_seconds']}s，"
             f"{'实盘' if self._engine_config['live_trading'] else '模拟'}模式，"
+            f"凭证来源 {self._auth.get('source')}，"
+            f"代理{'开' if self._engine_config['proxy'] else '关'}，"
             f"库内 {self._store.count_draws()} 期）"
         )
 
@@ -205,6 +217,147 @@ class HdskyDice(_PluginBase):
                     logger.warning(f"HDSky 掷骰子：停止线程失败 {error}")
         self._queue = None
         self._monitor = None
+
+    # ---------------- 站点凭证 ----------------
+
+    @staticmethod
+    def _list_sites() -> list[Any]:
+        """读取站点管理里的站点列表；宿主接口不可用时返回空列表。"""
+        try:
+            from app.db.oper.site import SiteOper
+
+            return list(SiteOper().list_order_by_pri())
+        except Exception as error:  # noqa: BLE001 - 读不到站点不该让插件起不来
+            logger.debug(f"HDSky 掷骰子：读取站点列表失败 {error}")
+            return []
+
+    @staticmethod
+    def _is_hdsky_site(site: Any) -> bool:
+        """按域名、地址或名称判断是不是天空站。"""
+        domain = str(getattr(site, "domain", "") or "").lower()
+        url = str(getattr(site, "url", "") or "").lower()
+        name = str(getattr(site, "name", "") or "")
+        return "hdsky" in domain or "hdsky" in url or "天空" in name or "hdsky" in name.lower()
+
+    def _pick_site(self) -> Optional[Any]:
+        """按配置选站点：指定了 ID 就用它，否则自动匹配天空。"""
+        sites = self._list_sites()
+        if not sites:
+            return None
+
+        raw_id = str(self._config.get("site_id") or "").strip()
+        if raw_id:
+            wanted = _to_int(raw_id, 0, 0, 10**9)
+            for site in sites:
+                if _to_int(getattr(site, "id", 0), 0, 0, 10**9) == wanted:
+                    return site
+            logger.warning(f"HDSky 掷骰子：配置的站点 #{wanted} 不存在，改为自动匹配天空")
+
+        for site in sites:
+            if self._is_hdsky_site(site):
+                return site
+        return None
+
+    @staticmethod
+    def _host_proxy() -> str:
+        """宿主的系统代理地址，站点勾了「使用代理」时用它。"""
+        try:
+            from app.sdk.config import settings
+
+            proxy = getattr(settings, "PROXY", None)
+        except Exception:  # noqa: BLE001 - 宿主配置结构变化时按无代理处理
+            return ""
+        if isinstance(proxy, dict):
+            return str(proxy.get("https") or proxy.get("http") or "")
+        return str(proxy or "")
+
+    def _resolve_auth(self) -> dict[str, Any]:
+        """解析本次运行使用的 Cookie / UA / 代理 / 站点地址。
+
+        优先用站点管理里的天空站（Cookie、UA、代理、域名都从那里来），
+        站点没配 Cookie 或读取失败时回退到插件里手动填的 Cookie。
+        """
+        manual_cookie = str(self._config.get("cookie") or "").strip()
+        manual_proxy = str(self._config.get("proxy") or "").strip()
+        auth: dict[str, Any] = {
+            "cookie": manual_cookie,
+            "ua": "",
+            "proxy": manual_proxy,
+            "base_url": "",
+            "source": "手动配置",
+            "site_name": "",
+            "site_id": None,
+            "note": "",
+        }
+        if not _to_bool(self._config.get("use_site"), True):
+            return auth
+
+        site = self._pick_site()
+        if site is None:
+            auth["note"] = "站点管理里没有匹配到天空（HDSky），已回退到手动配置的 Cookie"
+            return auth
+
+        name = str(getattr(site, "name", "") or "").strip()
+        domain = str(getattr(site, "domain", "") or "").strip()
+        url = str(getattr(site, "url", "") or "").strip()
+        auth["site_name"] = name
+        auth["site_id"] = getattr(site, "id", None)
+        auth["source"] = f"站点管理「{name}」" if name else "站点管理"
+        auth["ua"] = str(getattr(site, "ua", "") or "").strip()
+        auth["base_url"] = (url or (f"https://{domain}" if domain else "")).rstrip("/")
+
+        cookie = str(getattr(site, "cookie", "") or "").strip()
+        if cookie:
+            auth["cookie"] = cookie
+        elif manual_cookie:
+            auth["note"] = f"站点「{name}」未配置 Cookie，已回退到手动配置的 Cookie"
+        else:
+            auth["note"] = f"站点「{name}」未配置 Cookie，请先到站点管理更新"
+
+        # 站点勾了代理就用宿主系统代理；没勾则尊重插件里手动填的代理
+        if bool(getattr(site, "proxy", False)):
+            auth["proxy"] = self._host_proxy() or manual_proxy
+        else:
+            auth["proxy"] = manual_proxy
+        return auth
+
+    def _refresh_auth(self) -> None:
+        """重新读取站点凭证：站点管理里更新了 Cookie，点刷新即可生效，不用重载插件。"""
+        self._auth = self._resolve_auth()
+        if self._engine_config:
+            self._engine_config["cookie"] = self._auth.get("cookie") or ""
+            self._engine_config["ua"] = self._auth.get("ua") or ""
+            self._engine_config["proxy"] = self._auth.get("proxy") or ""
+            self._engine_config["base_url"] = self._auth.get("base_url") or ""
+
+    def _auth_info(self) -> dict[str, Any]:
+        """给页面和 API 用的凭证摘要，不返回 Cookie 本身。"""
+        auth = self._auth or {}
+        ua = str(auth.get("ua") or "")
+        return {
+            "source": auth.get("source") or "手动配置",
+            "site_name": auth.get("site_name") or "",
+            "has_cookie": bool(str(auth.get("cookie") or "").strip()),
+            "ua": (ua[:48] + "…") if len(ua) > 48 else ua,
+            "ua_custom": bool(ua),
+            "proxy": bool(auth.get("proxy")),
+            "base_url": auth.get("base_url") or "",
+            "note": auth.get("note") or "",
+        }
+
+    def _site_items(self) -> list[dict[str, Any]]:
+        """配置页的站点下拉项，天空排在前面。"""
+        entries: list[tuple[bool, str, Any]] = []
+        for site in self._list_sites():
+            site_id = getattr(site, "id", None)
+            if site_id is None:
+                continue
+            name = str(getattr(site, "name", "") or "").strip() or str(site_id)
+            domain = str(getattr(site, "domain", "") or "").strip()
+            title = f"{name}（{domain}）" if domain else name
+            entries.append((not self._is_hdsky_site(site), title, site_id))
+        entries.sort(key=lambda item: (item[0], item[1]))
+        return [{"title": title, "value": site_id} for _, title, site_id in entries]
 
     # ---------------- 数据 ----------------
 
@@ -591,6 +744,7 @@ class HdskyDice(_PluginBase):
             "profit": self._profit(),
             "options": list(OPTIONS),
             "seed": self._seed_info(),
+            "auth": self._auth_info(),
         }
 
     def _seed_info(self) -> dict:
@@ -619,17 +773,24 @@ class HdskyDice(_PluginBase):
     def api_refresh(self) -> dict:
         if self._monitor is None:
             return {"success": False, "message": "插件未启用"}
+        # 站点管理里的 Cookie 更新后，点刷新即重新读取
+        self._refresh_auth()
         self._monitor.trigger()
-        return {"success": True, "message": "已触发刷新，稍后重新打开页面查看"}
+        return {"success": True, "message": "已触发刷新，稍后重新打开页面查看", "auth": self._auth_info()}
 
     def api_check_cookie(self) -> dict:
         if self._monitor is None:
             return {"success": False, "message": "插件未启用"}
+        self._refresh_auth()
         client: HdskyClient = self._monitor.client_for()
         result = client.check_login()
+        message = str(result.get("message") or "")
+        auth = self._auth_info()
+        if not result.get("ok") and auth.get("site_name"):
+            message = f"{message}；请到站点管理更新「{auth.get('site_name')}」的 Cookie"
         if self._store is not None:
-            self._store.log("info" if result.get("ok") else "error", f"Cookie 检测：{result.get('message')}")
-        return {"success": bool(result.get("ok")), "message": result.get("message")}
+            self._store.log("info" if result.get("ok") else "error", f"Cookie 检测：{message}")
+        return {"success": bool(result.get("ok")), "message": message, "auth": auth}
 
     def api_bet(self, option: str = "", amount: str = "") -> dict:
         return self._place_manual_bet(option, amount)
@@ -755,6 +916,30 @@ class HdskyDice(_PluginBase):
                     {
                         "component": "VRow",
                         "content": [
+                            self._switch("use_site", "从站点管理读取凭证", 12, 4),
+                            {
+                                "component": "VCol",
+                                "props": {"cols": 12, "md": 4},
+                                "content": [
+                                    {
+                                        "component": "VSelect",
+                                        "props": {
+                                            "model": "site_id",
+                                            "label": "站点",
+                                            "items": self._site_items(),
+                                            "clearable": True,
+                                            "hint": "留空自动匹配天空（HDSky），Cookie / UA / 代理都从站点管理读",
+                                            "persistentHint": True,
+                                        },
+                                    }
+                                ],
+                            },
+                            self._text("proxy", "手动代理", "如 http://192.168.7.151:7890；站点勾了代理则用宿主代理", 12, 4),
+                        ],
+                    },
+                    {
+                        "component": "VRow",
+                        "content": [
                             {
                                 "component": "VCol",
                                 "props": {"cols": 12},
@@ -763,10 +948,10 @@ class HdskyDice(_PluginBase):
                                         "component": "VTextarea",
                                         "props": {
                                             "model": "cookie",
-                                            "label": "HDSky Cookie",
+                                            "label": "手动 Cookie（回退用）",
                                             "rows": 3,
                                             "placeholder": "粘贴浏览器里 hdsky.me 的完整 Cookie",
-                                            "hint": "必填。Cookie 失效后页面会提示，重新粘贴保存即可。",
+                                            "hint": "仅当关闭「从站点管理读取凭证」，或站点管理里天空没配 Cookie 时才用这里。",
                                             "persistentHint": True,
                                         },
                                     }
@@ -777,17 +962,16 @@ class HdskyDice(_PluginBase):
                     {
                         "component": "VRow",
                         "content": [
-                            self._text("proxy", "代理地址", "如 http://192.168.7.151:7890，留空直连", 12, 4),
                             self._text("poll_seconds", "轮询间隔(秒)", "10-600，默认 30", 12, 4),
                             self._text("draw_delay_seconds", "开奖后延迟(秒)", "到点后等多久再抓结果，默认 30", 12, 4),
+                            self._text("stat_window", "统计期数", "1-10000，默认 50", 12, 4),
                         ],
                     },
                     {
                         "component": "VRow",
                         "content": [
-                            self._text("stat_window", "统计期数", "1-10000，默认 50", 12, 4),
-                            self._text("seed_file", "历史数据文件", "插件数据目录下的文件名，也可填绝对路径", 12, 4),
-                            self._switch("probe_next_topic", "探测下一轮", 12, 4),
+                            self._text("seed_file", "历史数据文件", "插件数据目录下的文件名，也可填绝对路径", 12, 6),
+                            self._switch("probe_next_topic", "探测下一轮", 12, 6),
                         ],
                     },
                     {
@@ -841,6 +1025,7 @@ class HdskyDice(_PluginBase):
                                             "type": "warning",
                                             "variant": "tonal",
                                             "text": (
+                                                "默认从「站点管理」读取天空的 Cookie、UA 和代理，站点里更新 Cookie 后插件下次加载即可生效。"
                                                 "实盘下注会真的在论坛回帖消耗积分，请先用模拟模式跑几轮确认格式正确。"
                                                 "轮询间隔不要低于 10 秒，容易触发论坛限制。"
                                                 "下注项、轮数、方式在这里配置好，"
@@ -894,21 +1079,30 @@ class HdskyDice(_PluginBase):
                 }
             ]
 
-        if not str(self._config.get("cookie") or "").strip():
+        if not str((self._auth or {}).get("cookie") or "").strip():
             return [
                 {
                     "component": "VAlert",
                     "props": {
                         "type": "warning",
                         "variant": "tonal",
-                        "text": "还没配置 Cookie。到插件配置里粘贴 hdsky.me 的 Cookie 并保存，然后点「立即刷新」。"
-                        "（历史数据可以先在下面导入，不需要等 Cookie。）",
+                        "text": "还没拿到 Cookie。推荐到「站点管理」里给天空配好 Cookie，插件会自动读取它的 Cookie、UA 和代理；"
+                        "也可以关掉「从站点管理读取」后在这里手动粘贴。历史数据可以先在下面导入，不影响。",
                     },
                 },
                 self._data_card(),
             ]
 
         content: list[dict] = [self._action_bar(), self._round_card()]
+
+        auth_note = str((self._auth or {}).get("note") or "")
+        if auth_note:
+            content.append(
+                {
+                    "component": "VAlert",
+                    "props": {"type": "warning", "variant": "tonal", "text": auth_note, "class": "mb-3"},
+                }
+            )
 
         snapshot = self._snapshot()
         if snapshot.get("last_error"):
@@ -975,11 +1169,14 @@ class HdskyDice(_PluginBase):
             headline = "等待新一轮"
             color = "secondary"
 
+        auth = self._auth_info()
         details = [
             f"状态：{snapshot.get('phase_text')}",
             f"轮次：{('#' + str(snapshot.get('topicid'))) if snapshot.get('topicid') else '-'}",
             f"剩余：{self._countdown_text(snapshot)}",
             f"上次抓取：{snapshot.get('last_poll_at') or '-'}",
+            f"凭证：{auth.get('source') or '手动配置'}",
+            f"代理：{'开' if auth.get('proxy') else '关'}",
             f"模式：{'实盘' if snapshot.get('live_trading') else '模拟'}",
         ]
         return {
