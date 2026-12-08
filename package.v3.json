@@ -3,12 +3,13 @@
     "name": "HDSky 掷骰子",
     "description": "跟随 HDSky 掷骰子轮次自动抓开奖结果，统计位置点数与形态分布，支持固定/递增/倍注的自动下注队列与收益结算。默认模拟模式。",
     "labels": "站点,下注,统计",
-    "version": "1.0.0",
+    "version": "1.0.1",
     "icon": "Moviepilot_A.png",
     "author": "CruiseYu",
     "level": 1,
     "system_version": ">=3.0.0",
     "history": {
+      "v1.0.1": "历史数据文件改为多路径自动扫描（数据目录、seed 子目录、同级小写目录、有限深度递归，兼容多种文件名），新增详情页「导入历史数据」按钮与「历史数据」卡片，未配置 Cookie 时也能先导入；日志直接给出应当放入的完整路径。",
       "v1.0.0": "首版：跟随 HDSky forumid=71 掷骰子轮次抓开奖，统计位置点数/形态/盘面，首页仪表板与详情页，自动下注队列（固定/递增/倍注、命中即停），按赔率结算收益，开奖结果推送。"
     },
     "plugin_readme": "https://raw.githubusercontent.com/CruiseYuGH/MoviePilot-Plugins/main/plugins.v3/hdskydice/README.md",

@@ -20,7 +20,25 @@
 
 ### 导入历史开奖
 
-把原面板的 `seed/hdsky_draws_raw.jsonl` 拷到插件数据目录（`data/plugins/hdskydice/`）下，重启插件即可在空库时自动导入，2.8 万期一次入库。文件名可在配置里改。
+把原面板的 `seed/hdsky_draws_raw.jsonl` 拷到插件数据目录下，标准路径是：
+
+```
+/config/plugins/HdskyDice/hdsky_draws_raw.jsonl
+```
+
+MoviePilot 的配置根目录在容器里就是 `/config`，所以宿主机上通常是
+`<你的 MP 配置目录>/plugins/HdskyDice/hdsky_draws_raw.jsonl`。放好后不用重启，
+到插件详情页点「导入历史数据」即可，2.8 万期一次入库。
+
+插件会按以下顺序自动找文件，所以放错一层也能认出来：
+
+1. 配置里「历史数据文件」填的绝对路径（填相对路径则相对插件数据目录）
+2. 插件数据目录及其 `seed/`、`hdsky-dashboard/seed/` 子目录
+3. 同级的小写目录 `plugins/hdskydice/` 与 `plugins/hdskydice/seed/`
+4. 以上目录下深度有限的递归搜索
+
+文件名依次尝试 `hdsky_draws_raw.jsonl`、`hdsky_draws.jsonl`、`draws_raw.jsonl`、`draws.jsonl`。
+详情页「历史数据」卡片会显示实际导入的文件路径；日志里给的路径就是应当放的位置。
 
 ## 配置
 
@@ -54,6 +72,7 @@
 | GET | `plugin/HdskyDice/history?limit=50` | 开奖流水 |
 | GET | `plugin/HdskyDice/refresh` | 立即抓一次 |
 | GET | `plugin/HdskyDice/check_cookie` | 检测登录态 |
+| POST | `plugin/HdskyDice/import_seed?path=` | 导入历史 jsonl，不传 path 自动扫描 |
 | POST | `plugin/HdskyDice/bet?option=大&amount=1000` | 手动下注 |
 | POST | `plugin/HdskyDice/queue_start` | 按配置启动队列 |
 | GET | `plugin/HdskyDice/queue_stop` | 停止 |

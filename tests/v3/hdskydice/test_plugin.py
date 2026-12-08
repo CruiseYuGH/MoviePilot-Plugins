@@ -328,7 +328,7 @@ def test_plugin_metadata_and_form(monkeypatch, tmp_path):
     monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
     plugin = hdskydice.HdskyDice()
 
-    assert plugin.plugin_version == "1.0.0"
+    assert plugin.plugin_version == "1.0.1"
     assert hdskydice.CONFIG_DEFAULTS["live_trading"] is False
 
     form, defaults = plugin.get_form()
@@ -377,3 +377,141 @@ def test_parse_options_from_config_text():
         hdskydice.HdskyDice._parse_options("")
     with pytest.raises(ValueError):
         hdskydice.HdskyDice._parse_options("中:1000")
+
+
+# ---------------- 历史数据导入 ----------------
+
+def _write_seed(path: Path, count: int = 3) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [
+        {
+            "topicid": 1000 + index,
+            "draw_time": f"2026-03-{index + 1:02d} 15:18:13",
+            "kind": "大",
+            "dice": "4,5,4",
+        }
+        for index in range(count)
+    ]
+    path.write_text("\n".join(json.dumps(line) for line in lines), encoding="utf-8")
+    return path
+
+
+def test_seed_candidates_put_configured_absolute_path_first(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path / "HdskyDice")
+    plugin = hdskydice.HdskyDice()
+    plugin._config = {"seed_file": "/srv/seed/custom.jsonl"}
+
+    candidates = plugin._seed_candidates()
+    assert str(candidates[0]) == "/srv/seed/custom.jsonl"
+    # 相对路径按插件数据目录展开，并带上默认文件名作为兜底
+    assert tmp_path / "HdskyDice" / "hdsky_draws_raw.jsonl" in candidates
+    assert tmp_path / "HdskyDice" / "seed" / "hdsky_draws_raw.jsonl" in candidates
+
+
+def test_seed_search_finds_nested_file_in_data_dir(monkeypatch, tmp_path):
+    data = tmp_path / "HdskyDice"
+    seed = _write_seed(data / "import" / "hdsky_draws_raw.jsonl")
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: data)
+
+    plugin = hdskydice.HdskyDice()
+    plugin._config = {"seed_file": "hdsky_draws_raw.jsonl"}
+    assert plugin._search_seed() == seed
+
+
+def test_seed_search_checks_sibling_hdsky_dir(monkeypatch, tmp_path):
+    data = tmp_path / "plugins" / "HdskyDice"
+    seed = _write_seed(tmp_path / "plugins" / "hdsky_migrated" / "old" / "hdsky_draws_raw.jsonl")
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: data)
+
+    plugin = hdskydice.HdskyDice()
+    plugin._config = {}
+    assert plugin._search_seed() == seed
+
+
+def test_seed_search_ignores_unrelated_sibling_dirs(monkeypatch, tmp_path):
+    data = tmp_path / "plugins" / "HdskyDice"
+    _write_seed(tmp_path / "plugins" / "SomeOtherPlugin" / "hdsky_draws_raw.jsonl")
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: data)
+
+    plugin = hdskydice.HdskyDice()
+    plugin._config = {}
+    assert plugin._search_seed() is None
+
+
+def test_seed_search_accepts_alternate_filename(monkeypatch, tmp_path):
+    seed = _write_seed(tmp_path / "seed" / "draws.jsonl", count=2)
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+    plugin = hdskydice.HdskyDice()
+    plugin._config = {}
+
+    assert plugin._search_seed() == seed
+
+
+def test_init_imports_seed_from_data_dir(monkeypatch, tmp_path):
+    _write_seed(tmp_path / "hdsky_draws_raw.jsonl", count=4)
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False})
+    try:
+        assert plugin._store.count_draws() == 4
+        info = plugin._seed_info()
+        assert info["found"] is True
+        assert info["path"] == str(tmp_path / "hdsky_draws_raw.jsonl")
+        assert info["imported"] == 4
+    finally:
+        plugin.stop_service()
+
+
+def test_api_import_seed_reports_missing_and_expected_path(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False})
+    try:
+        result = plugin.api_import_seed()
+        assert result["success"] is False
+        assert str(tmp_path / "hdsky_draws_raw.jsonl") in result["message"]
+        assert result["seed"]["expected"].endswith("hdsky_draws_raw.jsonl")
+
+        # 放好文件后不重启也能导入，重复导入按期号合并
+        _write_seed(tmp_path / "hdsky_draws_raw.jsonl", count=2)
+        first = plugin.api_import_seed()
+        assert first["success"] is True and first["imported"] == 2 and first["total"] == 2
+
+        again = plugin.api_import_seed()
+        assert again["success"] is True
+        assert again["imported"] == 0 and again["total"] == 2
+    finally:
+        plugin.stop_service()
+
+
+def test_api_import_seed_with_explicit_path(monkeypatch, tmp_path):
+    seed = _write_seed(tmp_path / "outside" / "custom.jsonl", count=3)
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path / "HdskyDice")
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": False})
+    try:
+        result = plugin.api_import_seed(path=str(seed))
+        assert result["success"] is True
+        assert result["imported"] == 3
+        assert plugin._seed_info()["path"] == str(seed)
+
+        missing = plugin.api_import_seed(path=str(tmp_path / "nope.jsonl"))
+        assert missing["success"] is False
+        assert "不存在" in missing["message"]
+    finally:
+        plugin.stop_service()
+
+
+def test_page_shows_seed_path_without_cookie(monkeypatch, tmp_path):
+    monkeypatch.setattr(sys_modules_plugin_base(), "get_data_path", lambda self: tmp_path)
+    plugin = hdskydice.HdskyDice()
+    plugin.init_plugin({"enabled": True, "cookie": ""})
+    try:
+        page = plugin.get_page()
+        assert page[1]["component"] == "VCard"
+        text = page[1]["content"][1]["content"][0]["text"]
+        assert "未导入" in text
+        assert str(tmp_path / "hdsky_draws_raw.jsonl") in text
+    finally:
+        plugin.stop_service()

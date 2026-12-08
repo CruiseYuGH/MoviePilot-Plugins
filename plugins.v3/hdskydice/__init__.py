@@ -62,6 +62,14 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "seed_file": "hdsky_draws_raw.jsonl",
 }
 
+# 历史数据文件的常见命名，自动扫描时按顺序尝试
+SEED_NAMES: tuple[str, ...] = (
+    "hdsky_draws_raw.jsonl",
+    "hdsky_draws.jsonl",
+    "draws_raw.jsonl",
+    "draws.jsonl",
+)
+
 MODE_ITEMS = [
     {"title": "固定", "value": analytics.MODE_FIXED},
     {"title": "递增", "value": analytics.MODE_STEP},
@@ -122,7 +130,7 @@ class HdskyDice(_PluginBase):
         "支持固定/递增/倍注的自动下注队列与收益结算。默认模拟模式。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.0.1"
     plugin_label = "站点,下注,统计"
     plugin_author = "CruiseYu"
     author_url = "https://github.com/CruiseYuGH"
@@ -136,6 +144,8 @@ class HdskyDice(_PluginBase):
     _monitor: Optional[Monitor] = None
     _queue: Optional[BetQueue] = None
     _engine_config: dict[str, Any] = {}
+    # 最近一次历史数据导入的结果，详情页据此显示文件来源
+    _seed_report: dict[str, Any] = {}
 
     # ---------------- 生命周期 ----------------
 
@@ -151,6 +161,7 @@ class HdskyDice(_PluginBase):
         self._enabled = _to_bool(self._config.get("enabled"), False)
 
         self._store = Store(self.get_data_path())
+        self._seed_report = {}
         self._import_seed()
 
         # 引擎侧只关心运行期参数，表单里的展示项不传
@@ -197,33 +208,137 @@ class HdskyDice(_PluginBase):
 
     # ---------------- 数据 ----------------
 
-    def _import_seed(self) -> None:
-        """首次启用时导入抓取脚本留下的历史 jsonl，作为统计底座。"""
-        store = self._store
-        if store is None or store.count_draws() > 0:
-            return
+    def _seed_candidates(self) -> list[Path]:
+        """按优先级列出历史数据的候选路径。
 
-        name = str(self._config.get("seed_file") or "").strip()
-        if not name:
-            return
-        path = Path(name)
-        if not path.is_absolute():
-            path = self.get_data_path() / name
-        if not path.is_file():
-            logger.info(f"HDSky 掷骰子：未找到历史数据 {path}，从空库开始")
-            return
+        配置里填绝对路径时优先用它；否则在插件数据目录、`seed/` 子目录、同级小写插件目录
+        以及面板原始目录下按常见文件名依次尝试，避免用户把文件放错一层就导不进来。
+        """
+        data = Path(self.get_data_path())
+        configured = str(self._config.get("seed_file") or "").strip()
+        names = [configured] if configured else []
+        names += [name for name in SEED_NAMES if name not in names]
+
+        candidates: list[Path] = []
+        if configured:
+            raw = Path(configured).expanduser()
+            candidates.append(raw if raw.is_absolute() else data / raw)
+
+        directories = [
+            data,
+            data / "seed",
+            data / "hdsky-dashboard" / "seed",
+            data.parent / "hdskydice",
+            data.parent / "hdskydice" / "seed",
+            data.parent / "hdsky-dashboard" / "seed",
+        ]
+        for directory in directories:
+            for name in names:
+                candidates.append(directory / name)
+
+        ordered: list[Path] = []
+        seen: set[str] = set()
+        for path in candidates:
+            key = str(path)
+            if key not in seen:
+                seen.add(key)
+                ordered.append(path)
+        return ordered
+
+    def _search_roots(self) -> list[Path]:
+        """递归搜索的根目录：只看插件自己的数据目录和名字带 hdsky 的同级目录。
+
+        不扫同级全部目录，避免误认其它插件的同名文件。
+        """
+        data = Path(self.get_data_path())
+        roots = [data]
+        try:
+            for child in data.parent.iterdir():
+                if child.is_dir() and child != data and "hdsky" in child.name.lower():
+                    roots.append(child)
+        except OSError:
+            pass
+        return roots
+
+    def _search_seed(self) -> Optional[Path]:
+        """先在候选路径里找，再在相关目录里做有限深度搜索。"""
+        for path in self._seed_candidates():
+            if path.is_file():
+                return path
+
+        for root in self._search_roots():
+            if not root.is_dir():
+                continue
+            for name in SEED_NAMES:
+                try:
+                    for hit in root.rglob(name):
+                        if hit.is_file():
+                            return hit
+                except OSError:
+                    continue
+        return None
+
+    def _import_seed(self, path: Optional[str] = None, force: bool = False) -> dict[str, Any]:
+        """导入历史开奖 jsonl：默认只在空库时自动导入，手动导入可指定路径或强制重扫。"""
+        store = self._store
+        if store is None:
+            return {"ok": False, "message": "插件未初始化完成", "imported": 0, "total": 0}
+        if store.count_draws() > 0 and not force and not path:
+            return {
+                "ok": False,
+                "message": f"库内已有 {store.count_draws()} 期，无需重复导入",
+                "imported": 0,
+                "total": store.count_draws(),
+            }
+
+        if path:
+            target: Optional[Path] = Path(str(path)).expanduser()
+            if target is not None and not target.is_absolute():
+                target = Path(self.get_data_path()) / target
+        else:
+            target = self._search_seed()
+
+        if target is None or not target.is_file():
+            expected = Path(self.get_data_path()) / "hdsky_draws_raw.jsonl"
+            self._seed_report = {
+                "found": False,
+                "expected": str(expected),
+                "total": store.count_draws(),
+            }
+            if path:
+                logger.warning(f"HDSky 掷骰子：指定的历史数据文件不存在 {target}")
+                return {"ok": False, "message": f"文件不存在：{path}", "imported": 0, "total": store.count_draws()}
+            logger.warning(
+                f"HDSky 掷骰子：未找到历史数据文件，从空库开始。"
+                f"把 hdsky_draws_raw.jsonl 放到 {expected} 后，在详情页点「导入历史数据」即可，"
+                f"也可以在配置里把「历史数据文件」填成绝对路径"
+            )
+            return {
+                "ok": False,
+                "message": f"未找到历史数据文件，请放到 {expected}",
+                "imported": 0,
+                "total": store.count_draws(),
+            }
 
         try:
-            result = store.import_seed(path)
+            result = store.import_seed(target)
         except Exception as error:  # noqa: BLE001 - 导入失败不该挡住插件启动
             logger.error(f"HDSky 掷骰子：导入历史数据失败 {error}")
-            return
+            return {"ok": False, "message": f"导入失败：{error}", "imported": 0, "total": store.count_draws()}
 
+        self._seed_report = {
+            "found": True,
+            "path": str(target),
+            "imported": result.get("imported", 0),
+            "skipped": result.get("skipped", 0),
+            "total": result.get("total", 0),
+        }
         if result.get("ok"):
-            store.log("info", f"历史数据 {path.name}：{result.get('message')}")
-            logger.info(f"HDSky 掷骰子：{result.get('message')}")
+            store.log("info", f"历史数据 {target.name}：{result.get('message')}")
+            logger.info(f"HDSky 掷骰子：已从 {target} 导入，{result.get('message')}")
         else:
             logger.warning(f"HDSky 掷骰子：{result.get('message')}")
+        return result
 
     def _notify(self, title: str, text: str) -> None:
         """开奖推送，失败只记日志。"""
@@ -451,6 +566,13 @@ class HdskyDice(_PluginBase):
                 "summary": "继续队列",
             },
             {
+                "path": "/import_seed",
+                "endpoint": self.api_import_seed,
+                "methods": ["POST"],
+                "auth": "bear",
+                "summary": "导入历史开奖 jsonl（可指定路径，留空自动扫描）",
+            },
+            {
                 "path": "/queue_finish",
                 "endpoint": self.api_queue_finish,
                 "methods": ["GET"],
@@ -468,6 +590,27 @@ class HdskyDice(_PluginBase):
             "stats": analytics.compute_stats(draws, window, self._store.count_draws() if self._store else 0),
             "profit": self._profit(),
             "options": list(OPTIONS),
+            "seed": self._seed_info(),
+        }
+
+    def _seed_info(self) -> dict:
+        """历史数据状态：已导入就用实际路径，否则给出应当放进来的路径。"""
+        report = dict(self._seed_report or {})
+        expected = str(Path(self.get_data_path()) / "hdsky_draws_raw.jsonl")
+        report.setdefault("expected", expected)
+        report.setdefault("found", bool(report.get("path")))
+        report["total"] = self._store.count_draws() if self._store else 0
+        return report
+
+    def api_import_seed(self, path: str = "", force: bool = True) -> dict:
+        """导入历史开奖 jsonl：不传 path 时自动扫描候选位置，已导入过的按期号合并去重。"""
+        result = self._import_seed(path=path or None, force=force)
+        return {
+            "success": bool(result.get("ok")),
+            "message": str(result.get("message") or ""),
+            "imported": result.get("imported", 0),
+            "total": result.get("total", 0),
+            "seed": self._seed_info(),
         }
 
     def api_history(self, limit: int = 50) -> dict:
@@ -643,7 +786,7 @@ class HdskyDice(_PluginBase):
                         "component": "VRow",
                         "content": [
                             self._text("stat_window", "统计期数", "1-10000，默认 50", 12, 4),
-                            self._text("seed_file", "历史数据文件", "插件数据目录下的 jsonl 文件名", 12, 4),
+                            self._text("seed_file", "历史数据文件", "插件数据目录下的文件名，也可填绝对路径", 12, 4),
                             self._switch("probe_next_topic", "探测下一轮", 12, 4),
                         ],
                     },
@@ -758,9 +901,11 @@ class HdskyDice(_PluginBase):
                     "props": {
                         "type": "warning",
                         "variant": "tonal",
-                        "text": "还没配置 Cookie。到插件配置里粘贴 hdsky.me 的 Cookie 并保存，然后点「立即刷新」。",
+                        "text": "还没配置 Cookie。到插件配置里粘贴 hdsky.me 的 Cookie 并保存，然后点「立即刷新」。"
+                        "（历史数据可以先在下面导入，不需要等 Cookie。）",
                     },
-                }
+                },
+                self._data_card(),
             ]
 
         content: list[dict] = [self._action_bar(), self._round_card()]
@@ -781,6 +926,7 @@ class HdskyDice(_PluginBase):
             )
 
         content.append(self._summary_row())
+        content.append(self._data_card())
         content.append(self._kind_chart())
         content.append(self._position_table())
         content.append(self._market_card())
@@ -796,6 +942,7 @@ class HdskyDice(_PluginBase):
         buttons = [
             ("立即刷新", "primary", "plugin/HdskyDice/refresh", "get"),
             ("检测 Cookie", "info", "plugin/HdskyDice/check_cookie", "get"),
+            ("导入历史数据", "secondary", "plugin/HdskyDice/import_seed", "post"),
             ("启动队列", "success", "plugin/HdskyDice/queue_start", "post"),
             ("停止", "warning", "plugin/HdskyDice/queue_stop", "get"),
             ("继续", "secondary", "plugin/HdskyDice/queue_resume", "get"),
@@ -876,6 +1023,34 @@ class HdskyDice(_PluginBase):
             self._metric("顺子 / 豹子", f"{_num(kinds.get('顺子', 0))} / {_num(kinds.get('豹子', 0))}", "mdi-dice-d6", 6, 3),
         ]
         return {"component": "VRow", "content": cards}
+
+    def _data_card(self) -> dict:
+        """历史数据来源：已导入就显示实际文件，未导入就直接给出该放的位置。"""
+        info = self._seed_info()
+        total = info.get("total") or 0
+        if info.get("path"):
+            lines = [
+                f"历史数据：已导入 {_num(info.get('imported') or 0)} 期，合并后库内 {_num(total)} 期",
+                f"文件：{info.get('path')}",
+            ]
+            if info.get("skipped"):
+                lines.append(f"跳过 {_num(info.get('skipped'))} 行无法解析的记录")
+        else:
+            lines = [
+                f"历史数据：未导入，当前库内 {_num(total)} 期（每轮自动攒）",
+                f"把 hdsky_draws_raw.jsonl 放到：{info.get('expected')}",
+                "放好后点上方「导入历史数据」，不用重启插件；也可以在配置里把「历史数据文件」填成绝对路径。",
+            ]
+        return self._card(
+            "历史数据",
+            [
+                {
+                    "component": "div",
+                    "props": {"class": "text-body-2", "style": "white-space: pre-line"},
+                    "text": "\n".join(lines),
+                }
+            ],
+        )
 
     def _metric(self, title: str, value: str, icon: str, cols: int, md: int) -> dict:
         return {
