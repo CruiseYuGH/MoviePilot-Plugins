@@ -10,6 +10,8 @@
 | --- | --- | --- | --- |
 | `CrabPTDaily` | 蟹黄堡每日任务 | 1.0.0 | 每天自动完成蟹黄堡（mr.crabpt.vip）的随机签到、每日拼手气红包与积分抽奖，先查状态再动手，可设保留积分；首页仪表板看当日战果。 |
 | `HdskyDice` | HDSky 掷骰子 | 1.1.1 | 跟随 HDSky 掷骰子轮次抓开奖，统计位置点数与形态分布，支持自动下注队列与收益结算。Cookie / UA / 代理从站点管理读取，默认模拟模式。 |
+| `NodeLocSignin` | NodeLoc 签到 | 1.3.7 | 每天自动完成 NodeLoc（nodeloc.com）签到，Cookie 留空自动读站点管理，先查状态再提交，记录今日积分与连续天数。第三方插件原样收录。 |
+| `SunnySignin` | SunnyPT 签到 | 1.1.5 | SunnyPT（sunnypt.top）每日签到，账号密码换 Token 并复用，记录魔力、连续天数、累计天数、补签卡与排名，支持 2FA 与代理。第三方插件原样收录。 |
 
 ## 目录结构
 
@@ -29,6 +31,16 @@ MoviePilot-Plugins/
 │       ├── tasks.py        # 三项任务的编排与跳过条件
 │       ├── store.py        # token / 当日状态 / 流水
 │       └── README.md
+├── plugins.v3/sunnysignin/     # SunnyPT 签到（第三方，原样收录）
+│   ├── __init__.py             # SunnySignin 主类（登录 / 签到 / 通知 / API）
+│   ├── dist/assets_sunny100/   # 预构建 Vue 前端（remoteEntry.js 由宿主加载）
+│   ├── frontend/               # 前端源码
+│   └── README.md
+├── plugins.v3/nodelocsignin/   # NodeLoc 签到（第三方，原样收录）
+│   ├── __init__.py             # NodelocSignin 主类（Cookie 读取 / 签到 / API）
+│   ├── dist/assets_v137/       # 预构建 Vue 前端
+│   ├── frontend/               # 前端源码
+│   └── README.md
 ├── tests/v3/               # 单测（不放进插件目录，插件会整目录下发）
 ├── icons/                  # 插件图标
 ├── package.v3.json         # 市场索引

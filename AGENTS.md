@@ -9,6 +9,7 @@
 - 一个插件对应一个与主类名全小写一致的目录（`class HdskyDice` → `plugins.v3/hdskydice/`），主类定义在 `__init__.py`。
 - `plugin_version`、`package.v3.json` 的 `version`、`history` 顶部版本号三者必须一致，`history` 按语义版本降序。
 - 图标放 `icons/`，索引里的 `icon` 与插件的 `plugin_icon` 用同一文件名。
+- 第三方插件原样收录（`sunnysignin`、`nodelocsignin`）时不改其代码，`plugin_icon` 保持原值，市场列表图标另放 `icons/` 并在索引里引用。
 - 只用 `app.sdk.*` 公开契约（配置、日志、缓存、事件、网络、服务）；不导入 `app.core.*`、`app.helper.*`、`app.utils.*`、`app.db.models.*`，不持有 `SessionFactory`。
 - 不跨插件导入、不改写 `sys.path`。
 - 插件运行数据写入插件数据目录（`get_data_path()`），不写回源码目录，也不建宿主数据库表。

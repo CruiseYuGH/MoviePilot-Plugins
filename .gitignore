@@ -166,3 +166,9 @@ cython_debug/
 node_modules/
 yarn.lock
 .DS_Store
+
+# pytest 临时目录
+.tmp-pytest/
+
+# pytest 临时目录
+.tmp-pytest/
