@@ -7,7 +7,11 @@
     waiting_result  等这一轮开奖：中豹子就停，没中就继续下一轮
     claiming   魔力压到阈值以下后，回帖领救济金
     verifying  等 60 秒读 index.php，确认到账（增量 ≥ 10w）
+    burning    到账后魔力又变高，按开关继续压空（步骤 7，复用 betting / waiting_result）
     done / unverified / error
+
+`stage` 区分这一轮压空的目的：`claim` 是「压空了去领救济金」，`burn` 是「领到了再压空」。
+两者下注规则完全一样，只有压到阈值以下时的收尾不同。
 
 流程不依赖宿主调度精度，线程自己的节奏由 `poll_seconds` / `verify_delay` 控制，
 cron 只负责「什么时候把流程拉起来」。
@@ -32,10 +36,15 @@ PHASE_TEXT = {
     "await_confirm": "等待确认领取",
     "claiming": "提交领取",
     "verifying": "核对发放",
+    "burning": "到账后压空",
     "done": "已完成",
     "unverified": "未确认发放",
     "error": "出错",
 }
+
+# 下注的两个目的：压空去领 / 领到后继续压空
+STAGE_CLAIM = "claim"
+STAGE_BURN = "burn"
 
 # 开奖时间过了这么久还没结果，就在日志里提醒一次
 RESULT_GRACE_SECONDS = 180
@@ -265,9 +274,17 @@ class FlowWorker(threading.Thread):
                 next_check = fmt_time(due_at)
             elif parse_time(state.get("auto_retry_at")):
                 next_check = str(state.get("auto_retry_at"))
+        phase = str(state.get("phase") or "idle")
+        stage = str(state.get("stage") or "")
+        phase_text = PHASE_TEXT.get(phase, "空闲")
+        # 到账后的压空单独显示，别和下注去领混在一起
+        if stage == STAGE_BURN and phase in ("betting", "waiting_result", "await_bet"):
+            phase_text = f"{PHASE_TEXT.get(STAGE_BURN, '到账后压空')} · {phase_text}"
         return {
             **state,
-            "phase_text": PHASE_TEXT.get(str(state.get("phase") or "idle"), "空闲"),
+            "phase_text": phase_text,
+            "stage": stage,
+            "burning": stage == STAGE_BURN,
             "last_claim": last_claim.strftime(TIME_FMT) if last_claim else "",
             "due_at": due_at.strftime(TIME_FMT) if due_at else "",
             "due_passed": due_passed,
@@ -277,6 +294,7 @@ class FlowWorker(threading.Thread):
             "bet_amount": int(config.get("bet_amount") or 100000),
             "auto_bet": bool(config.get("auto_bet")),
             "auto_claim": bool(config.get("auto_claim")),
+            "burn_after_claim": _truthy(config.get("burn_after_claim"), False),
             "auto_schedule": auto_schedule,
             "auto_retries": int(state.get("auto_retries") or 0),
             "live": bool(config.get("live_trading")),
@@ -303,6 +321,7 @@ class FlowWorker(threading.Thread):
         self._store.update_state(
             bonus=bonus,
             bonus_at=now_text(),
+            stage=STAGE_CLAIM,
             last_claim=last_claim.strftime(TIME_FMT) if last_claim else "",
             due_at=due_at.strftime(TIME_FMT) if due_at else "",
         )
@@ -324,7 +343,7 @@ class FlowWorker(threading.Thread):
 
         if not bool(config.get("auto_bet")):
             self._store.update_state(
-                phase="await_bet", running=True,
+                phase="await_bet", running=True, stage=STAGE_CLAIM,
                 message=f"魔力 {int(bonus):,}，需要下注把它压到 {threshold} 以下",
             )
             self._notify("救济金 · 等待下注",
@@ -332,7 +351,7 @@ class FlowWorker(threading.Thread):
                          f"自动下注开关未打开，请在插件详情页确认后再下注。")
             return
 
-        self._store.update_state(phase="betting", running=True,
+        self._store.update_state(phase="betting", running=True, stage=STAGE_CLAIM,
                                  message=f"魔力 {int(bonus):,}，开始压豹子")
 
     def _step_bet(self, state: dict[str, Any]) -> None:
@@ -343,7 +362,7 @@ class FlowWorker(threading.Thread):
 
         threshold = int(config.get("broke_threshold") or 0)
         if bonus <= threshold:
-            self._enter_claim(state, bonus, "魔力已低于阈值，不押了")
+            self._settle_broke(state, bonus, "魔力已低于阈值，不押了")
             return
 
         round_ = client.fetch_open_round()
@@ -421,10 +440,12 @@ class FlowWorker(threading.Thread):
             return
 
         self._waiting_logged = ""
+        burning = str(state.get("stage") or "") == STAGE_BURN
         if round_.kind == "豹子":
+            where = "救济金押注" if burning else "压空"
             self._finish(
                 "done", "win",
-                f"#{topicid} 开豹子，命中并停止下注（第 {int(state.get('rounds') or 0)} 轮）",
+                f"#{topicid} 开豹子，命中并停止{where}（第 {int(state.get('rounds') or 0)} 轮）",
                 notify=True,
             )
             return
@@ -439,7 +460,7 @@ class FlowWorker(threading.Thread):
         )
 
         if bonus <= threshold:
-            self._enter_claim(state, bonus, "魔力已压到阈值以下，准备领取")
+            self._settle_broke(state, bonus, "魔力已压到阈值以下，准备领取")
             return
 
         if int(state.get("rounds") or 0) >= int(config.get("max_rounds") or 20):
@@ -449,13 +470,16 @@ class FlowWorker(threading.Thread):
             return
 
         if not bool(config.get("auto_bet")):
-            self._store.update_state(phase="await_bet", running=True,
-                                     message=f"魔力仍有 {int(bonus):,}，等待手动确认继续")
+            self._store.update_state(
+                phase="await_bet", running=True, stage=state.get("stage") or STAGE_CLAIM,
+                message=f"魔力仍有 {int(bonus):,}，等待手动确认继续",
+            )
             self._notify("救济金 · 等待继续下注",
                          f"本轮没中，魔力仍有 {int(bonus):,}。自动下注开关已关，请手动确认。")
             return
 
-        self._store.update_state(phase="betting", running=True, message="继续压豹子")
+        self._store.update_state(phase="betting", running=True,
+                                 stage=state.get("stage") or STAGE_CLAIM, message="继续压豹子")
         self._wait_until = 0.0
 
     def _step_claim(self, state: dict[str, Any]) -> None:
@@ -504,18 +528,39 @@ class FlowWorker(threading.Thread):
         self._store.update_state(bonus=bonus, bonus_at=now_text())
         if gained >= need:
             stamp = now_text()
+            # 领取成功 → 上次领取时间改成现在，下次可领 = 现在 + 间隔
             self._store.update_state(
-                phase="done", running=False, finished_at=stamp,
                 last_claim=stamp,
                 verify={**verify, "checks": checks, "gained": gained, "result": "granted"},
-                message=f"救济金已到账：魔力 +{int(gained):,}",
             )
-            # 领取成功 → 上次领取时间改成现在，下次可领 = 现在 + 间隔
             try:
                 self._on_claimed(stamp)
             except Exception as error:  # noqa: BLE001 - 回写失败不影响已到账的事实
                 self._store.log("warning", f"回写上次领取时间失败：{type(error).__name__}: {error}")
             self._store.log("info", f"核对发放：魔力 {int(base):,} → {int(bonus):,}（+{int(gained):,}）")
+
+            threshold = int(config.get("broke_threshold") or 0)
+            want_burn = _truthy(config.get("burn_after_claim")) and bonus > threshold
+            if want_burn and not _truthy(config.get("auto_bet"), True):
+                self._finish("done", "claimed",
+                             f"救济金已到账 +{int(gained):,}，但自动下注关闭，未用救济金押注"
+                             f"（下次可领 "
+                             f"{(datetime.now() + timedelta(days=int(config.get('claim_interval_days') or 7))).strftime(TIME_FMT)}）",
+                             notify=True)
+                return
+            if want_burn:
+                # 步骤 7：救济金到账后继续押豹子，把它也压空
+                self._store.update_state(
+                    phase="betting", running=True, stage=STAGE_BURN, rounds=0,
+                    message=f"救济金已到账 +{int(gained):,}，用这笔继续押豹子压空",
+                )
+                self._store.log("info", f"到账后继续压空：当前魔力 {int(bonus):,}，阈值 {threshold}")
+                self._notify("救济金 · 已到账，继续押注",
+                             f"救济金到账 +{int(gained):,}，当前魔力 {int(bonus):,}。\n"
+                             f"按开关继续押「豹子 10w」，中豹子就停，押空就等下周。")
+                self._wait_until = 0.0
+                return
+
             self._finish("done", "claimed",
                          f"救济金已到账，魔力 +{int(gained):,}，下次可领 "
                          f"{(datetime.now() + timedelta(days=int(config.get('claim_interval_days') or 7))).strftime(TIME_FMT)}",
@@ -547,14 +592,25 @@ class FlowWorker(threading.Thread):
 
     # ---------------- 内部工具 ----------------
 
+    def _settle_broke(self, state: dict[str, Any], bonus: float, message: str) -> None:
+        """压到阈值以下：还没领就转去领取；已经领过（stage=burn）就收工等下周。"""
+        config = self._config()
+        if str(state.get("stage") or "") == STAGE_BURN:
+            due = self._due_at(self._effective_last_claim(config, self._store.state()), config)
+            tail = f"，下次检测 {fmt_time(due)}" if due else ""
+            self._finish("done", "burned",
+                         f"救济金也押完了（魔力 {int(bonus):,}），等下周{tail}", notify=True)
+            return
+        self._enter_claim(state, bonus, message)
+
     def _enter_claim(self, state: dict[str, Any], bonus: float, message: str) -> None:
         config = self._config()
         if bool(config.get("auto_claim")):
-            self._store.update_state(phase="claiming", running=True, message=message)
+            self._store.update_state(phase="claiming", running=True, stage=STAGE_CLAIM, message=message)
             self._wait_until = 0.0
             return
         self._store.update_state(
-            phase="await_confirm", running=True,
+            phase="await_confirm", running=True, stage=STAGE_CLAIM,
             message=f"{message}（魔力 {int(bonus):,}），自动领取未打开，等待确认",
         )
         self._store.log("warning", "魔力已空，自动领取开关关闭，等待人工确认")

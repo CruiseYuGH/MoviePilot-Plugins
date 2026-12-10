@@ -44,6 +44,7 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "live_trading": False,   # 实盘：真下注、真回帖；关掉只走模拟
     "auto_bet": True,        # 满足条件后自动压豹子
     "auto_claim": False,     # 压空后自动回帖领取（建议先人工确认一次）
+    "burn_after_claim": False,  # 到账后用救济金继续押豹子压空（步骤 7）
     # 站点凭证
     "use_site": True,
     "site_id": "",
@@ -132,11 +133,11 @@ class SkyRelief(_PluginBase):
 
     plugin_name = "HDSky 救济金"
     plugin_desc = (
-        "满一周且在魔力低于阈值时，按轮下「豹子 10w」把魔力压空，"
-        "到救济金帖回帖申请，一分钟后再读首页核对是否到账。默认模拟模式。"
+        "满一周且魔力低于阈值时，按轮下「豹子 10w」把余额压空，到救济金帖回帖申请，"
+        "一分钟后再读首页核对是否到账；到账后可按开关继续用救济金押注压空。默认模拟模式。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.1.0"
+    plugin_version = "1.2.0"
     plugin_label = "站点,下注,救济金"
     plugin_author = "CruiseYu"
     author_url = "https://github.com/CruiseYuGH"
@@ -180,15 +181,17 @@ class SkyRelief(_PluginBase):
                 f"HDSky 救济金：已启动（{'实盘' if self._live else '模拟'}模式，"
                 f"阈值 {int(self._config['broke_threshold'])}，单注 {_num(self._config['bet_amount'])}，"
                 f"自动下注{'开' if self._auto_bet else '关'}，"
-                f"自动领取{'开' if self._auto_claim else '关'}，凭证来源 {self._auth.get('source')}）"
+                f"自动领取{'开' if self._auto_claim else '关'}，"
+                f"到账后继续押注{'开' if _to_bool(self._config.get('burn_after_claim'), False) else '关'}，"
+                f"凭证来源 {self._auth.get('source')}）"
             )
         else:
             logger.info("HDSky 救济金：插件未启用")
 
     def _normalize_config(self) -> None:
         cfg = self._config
-        for key in ("enabled", "dashboard", "notify", "live_trading", "auto_bet", "auto_claim", "use_site",
-                    "auto_schedule"):
+        for key in ("enabled", "dashboard", "notify", "live_trading", "auto_bet", "auto_claim",
+                    "burn_after_claim", "use_site", "auto_schedule"):
             cfg[key] = _to_bool(cfg.get(key), bool(CONFIG_DEFAULTS[key]))
         cfg["claim_interval_days"] = _to_int(cfg.get("claim_interval_days"), 7, 1, 60)
         cfg["broke_threshold"] = _to_int(cfg.get("broke_threshold"), 1000, 0, 10**9)
@@ -724,6 +727,11 @@ class SkyRelief(_PluginBase):
                     {"component": "VRow", "content": [
                         self._text("claim_body", "回帖内容", 12, 8),
                     ]},
+                    {"component": "VRow", "content": [
+                        self._switch("burn_after_claim", "到账后用救济金继续押注", 6, 4,
+                                     "救济金到账后若魔力仍高于阈值，继续押「豹子 10w」把它也压空；"
+                                     "中豹子照旧停，押空就等下周", color="warning"),
+                    ]},
                 ]),
                 self._card("站点凭证", "mdi-account-key", [
                     {"component": "VRow", "content": [
@@ -883,7 +891,9 @@ class SkyRelief(_PluginBase):
             f"单注 {_num(self._config.get('bet_amount'))} · 最多 {self._config.get('max_rounds')} 轮 · "
             f"阈值 {_num(self._config.get('broke_threshold'))}",
             f"自动下注 {'开' if self._auto_bet else '关'} · 自动领取 {'开' if self._auto_claim else '关'} · "
-            f"领取后 {self._config.get('verify_delay')}s 核对（≥{_num(self._config.get('verify_gain'))} 算到账）",
+            f"到账后继续押 {'开' if _to_bool(self._config.get('burn_after_claim'), False) else '关'}",
+            f"领取后 {self._config.get('verify_delay')}s 核对（≥{_num(self._config.get('verify_gain'))} 算到账，"
+            f"最多 {self._config.get('verify_retries')} 次）",
             f"救济金主题 #{self._config.get('claim_topic_id')} · 回帖「{self._config.get('claim_body')}」",
             f"到点自动开跑 {'开' if _to_bool(self._config.get('auto_schedule'), True) else '关'} · "
             f"失败重试 {self._config.get('auto_retry_minutes')} 分钟 × {self._config.get('auto_retry_max')} 次 · "

@@ -19,6 +19,8 @@ DEFAULT_STATE: dict[str, Any] = {
     # idle / checking / betting / waiting_result / await_bet / await_confirm /
     # claiming / verifying / done / unverified / error
     "phase": "idle",
+    # 这一轮下注的目的：claim = 压空去领救济金；burn = 到账后继续压空（步骤 7）
+    "stage": "",
     "message": "",
     "reason": "",
     "bonus": None,

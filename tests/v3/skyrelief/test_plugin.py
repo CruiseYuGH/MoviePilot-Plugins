@@ -282,6 +282,116 @@ def test_winning_leopard_stops_betting(harness):
     assert len(client.replies) == 1
 
 
+# ---------------- 步骤 7：到账后用救济金继续押 ----------------
+
+
+def test_after_claim_keeps_burning_until_broke(harness):
+    """到账后继续押：救济金也押完 → 结束并等下周。"""
+    store, clock, build = harness
+    client = FakeClient(500, [open_round(50001)])
+    worker, _ = build(client, burn_after_claim=True)
+
+    worker.start_flow("test")
+    worker.tick()  # 魔力已 ≤ 阈值 → claiming
+    assert store.state()["phase"] == "claiming"
+
+    worker.tick()  # 回帖领取 → verifying
+    assert client.replies[-1][0] == 49625
+
+    client.bonus = 100_500  # 救济金到账 10w
+    clock.advance(120)
+    worker.tick()
+
+    state = store.state()
+    assert state["phase"] == "betting"     # 不是 done，而是接着押
+    assert state["stage"] == "burn"
+    assert state["running"] is True
+    assert worker.snapshot()["phase_text"].startswith("到账后压空")
+
+    before = len(client.replies)
+    worker.tick()  # 用救济金押一注
+    assert len(client.replies) == before + 1
+    assert client.replies[-1] == (50001, "豹子 100000")
+
+    client.settle(50001, "小", (1, 2, 3))
+    client.bonus = 500
+    clock.advance()
+    worker.tick()
+
+    state = store.state()
+    assert state["phase"] == "done"
+    assert state["reason"] == "burned"
+    assert state["running"] is False
+    assert "等下周" in state["message"]
+
+
+def test_after_claim_hit_leopard_stops(harness):
+    """救济金押注中了豹子 → 立刻停，不再押、也不会重复领取。"""
+    store, clock, build = harness
+    client = FakeClient(500, [open_round(50001)])
+    worker, _ = build(client, burn_after_claim=True)
+
+    worker.start_flow("test")
+    worker.tick()
+    worker.tick()
+    client.bonus = 100_500
+    clock.advance(120)
+    worker.tick()  # 到账 → 继续押
+    worker.tick()  # 押一注
+
+    client.settle(50001, "豹子", (6, 6, 6))
+    clock.advance()
+    worker.tick()
+
+    state = store.state()
+    assert state["phase"] == "done"
+    assert state["reason"] == "win"
+    assert state["running"] is False
+    assert "救济金押注" in state["message"]
+    # 只回了一次领取帖
+    assert [item[0] for item in client.replies].count(49625) == 1
+
+
+def test_after_claim_burn_off_ends_at_claim(harness):
+    """开关关掉时维持原行为：到账即结束，不拿救济金再押。"""
+    store, clock, build = harness
+    client = FakeClient(500, [open_round(50001)])
+    worker, _ = build(client, burn_after_claim=False)
+
+    worker.start_flow("test")
+    worker.tick()
+    worker.tick()
+    client.bonus = 100_500
+    clock.advance(120)
+    worker.tick()
+
+    state = store.state()
+    assert state["phase"] == "done"
+    assert state["reason"] == "claimed"
+    # 到账后没有多余的下注
+    assert [item[0] for item in client.replies].count(50001) == 0
+
+
+def test_after_claim_burn_requires_auto_bet(harness):
+    """到账后压空开关开着，但自动下注关着 → 收尾说明清楚，不乱押。"""
+    store, clock, build = harness
+    client = FakeClient(500, [open_round(50001)])
+    worker, _ = build(client, burn_after_claim=True, auto_bet=False)
+
+    worker.start_flow("test")
+    worker.tick()
+    worker.tick()
+    client.bonus = 100_500
+    clock.advance(120)
+    worker.tick()
+
+    state = store.state()
+    assert state["phase"] == "done"
+    assert state["reason"] == "claimed"
+    assert "自动下注关闭" in state["message"]
+    assert [item[0] for item in client.replies].count(50001) == 0
+
+
 def test_await_confirm_when_auto_claim_off(harness):
     store, clock, build = harness
     client = FakeClient(500, [open_round()])
@@ -549,12 +659,14 @@ def test_plugin_writes_back_last_claim_time(monkeypatch, tmp_path):
 
 def test_plugin_metadata_and_defaults():
     assert SkyRelief.plugin_name == "HDSky 救济金"
-    assert SkyRelief.plugin_version == "1.1.0"
+    assert SkyRelief.plugin_version == "1.2.0"
     assert SkyRelief.plugin_config_prefix == "skyrelief_"
     # 默认必须是模拟模式，且自动回帖关闭
     assert skyrelief.CONFIG_DEFAULTS["live_trading"] is False
     assert skyrelief.CONFIG_DEFAULTS["auto_claim"] is False
     assert skyrelief.CONFIG_DEFAULTS["claim_topic_id"] == 49625
+    # 步骤 7 会拿真金白银再赌一把，默认关闭
+    assert skyrelief.CONFIG_DEFAULTS["burn_after_claim"] is False
     # 默认到点自动开跑，cron 只是兜底巡检
     assert skyrelief.CONFIG_DEFAULTS["auto_schedule"] is True
     assert skyrelief.CONFIG_DEFAULTS["cron"] == "*/5 * * * *"
