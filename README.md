@@ -10,6 +10,7 @@
 | --- | --- | --- | --- |
 | `CrabPTDaily` | 蟹黄堡每日任务 | 1.0.0 | 每天自动完成蟹黄堡（mr.crabpt.vip）的随机签到、每日拼手气红包与积分抽奖，先查状态再动手，可设保留积分；首页仪表板看当日战果。 |
 | `HdskyDice` | HDSky 掷骰子 | 1.1.1 | 跟随 HDSky 掷骰子轮次抓开奖，统计位置点数与形态分布，支持自动下注队列与收益结算。Cookie / UA / 代理从站点管理读取，默认模拟模式。 |
+| `SkyRelief` | HDSky 救济金 | 1.0.0 | 满一周且魔力低于阈值时按轮下「豹子 10w」压空，到救济金帖回帖申请，一分钟后再读首页核对是否到账。默认模拟模式。 |
 | `NodeLocSignin` | NodeLoc 签到 | 1.3.7 | 每天自动完成 NodeLoc（nodeloc.com）签到，Cookie 留空自动读站点管理，先查状态再提交，记录今日积分与连续天数。第三方插件原样收录。 |
 | `SunnySignin` | SunnyPT 签到 | 1.1.5 | SunnyPT（sunnypt.top）每日签到，账号密码换 Token 并复用，记录魔力、连续天数、累计天数、补签卡与排名，支持 2FA 与代理。第三方插件原样收录。 |
 
@@ -31,6 +32,12 @@ MoviePilot-Plugins/
 │       ├── tasks.py        # 三项任务的编排与跳过条件
 │       ├── store.py        # token / 当日状态 / 流水
 │       └── README.md
+├── plugins.v3/skyrelief/       # HDSky 救济金
+│   ├── __init__.py             # SkyRelief 主类：配置 / 详情页 / API / 仪表板
+│   ├── flow.py                 # 状态机：查资格 → 压空 → 领取 → 核对
+│   ├── client.py               # 读魔力、找轮次、回帖
+│   ├── store.py                # 流程状态、下注流水、执行记录
+│   └── README.md
 ├── plugins.v3/sunnysignin/     # SunnyPT 签到（第三方，原样收录）
 │   ├── __init__.py             # SunnySignin 主类（登录 / 签到 / 通知 / API）
 │   ├── dist/assets_sunny100/   # 预构建 Vue 前端（remoteEntry.js 由宿主加载）
