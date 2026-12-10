@@ -25,6 +25,10 @@ DEFAULT_STATE: dict[str, Any] = {
     "bonus_at": "",
     "due_at": "",
     "last_claim": "",
+    # 到点自动开跑：已消费的到期窗口 / 失败重试时间 / 该窗口内累计失败次数
+    "auto_due": "",
+    "auto_retry_at": "",
+    "auto_retries": 0,
     "rounds": 0,
     "bet": None,
     "claim_at": "",

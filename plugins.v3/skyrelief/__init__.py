@@ -64,8 +64,12 @@ CONFIG_DEFAULTS: dict[str, Any] = {
     "verify_delay": 60,
     "verify_gain": 100000,
     "verify_retries": 3,
-    # 定时
-    "cron": "15 9 * * *",
+    # 定时：到点自动开跑（上次领取 + 间隔天数，同一时刻，秒级对齐）
+    "auto_schedule": True,
+    "auto_retry_minutes": 30,
+    "auto_retry_max": 3,
+    # cron 只作兜底巡检，默认每 5 分钟醒一次，未到点不读站点
+    "cron": "*/5 * * * *",
 }
 
 
@@ -91,6 +95,26 @@ def _num(value: Any) -> str:
     return f"{int(number):,}" if number == int(number) else f"{number:,.2f}"
 
 
+def _next_check_text(snapshot: dict[str, Any]) -> str:
+    """给页面/命令用的一句话：什么时候会再自动检测。"""
+    if snapshot.get("next_check_at"):
+        return str(snapshot["next_check_at"])
+    if snapshot.get("due_passed"):
+        return "已到期（等下次窗口或手动开始）" if not snapshot.get("auto_schedule", True) else "已到期"
+    if not snapshot.get("auto_schedule", True):
+        return "仅手动"
+    return "未设置上次领取时间"
+
+
+def _next_due_text(stamp: Any, config: dict[str, Any]) -> str:
+    """stamp + 间隔天数 → 下次可领时间串；stamp 解析不了就返回「未知」。"""
+    parsed = parse_time(stamp)
+    if parsed is None:
+        return "未知"
+    days = max(1, int(config.get("claim_interval_days") or 7))
+    return (parsed + timedelta(days=days)).strftime(TIME_FMT)
+
+
 def _envelope(success: bool, message: str = "", data: Optional[dict] = None) -> Any:
     """宿主三字段 envelope：success / message / data，业务数据一律放 data。"""
     payload: dict[str, Any] = {
@@ -112,7 +136,7 @@ class SkyRelief(_PluginBase):
         "到救济金帖回帖申请，一分钟后再读首页核对是否到账。默认模拟模式。"
     )
     plugin_icon = "Moviepilot_A.png"
-    plugin_version = "1.0.0"
+    plugin_version = "1.1.0"
     plugin_label = "站点,下注,救济金"
     plugin_author = "CruiseYu"
     author_url = "https://github.com/CruiseYuGH"
@@ -147,6 +171,7 @@ class SkyRelief(_PluginBase):
             config_provider=self._config_for_flow,
             notifier=self._notify,
             client_factory=self._build_client,
+            on_claimed=self._remember_claim_time,
         )
         self._worker.start()
 
@@ -162,7 +187,8 @@ class SkyRelief(_PluginBase):
 
     def _normalize_config(self) -> None:
         cfg = self._config
-        for key in ("enabled", "dashboard", "notify", "live_trading", "auto_bet", "auto_claim", "use_site"):
+        for key in ("enabled", "dashboard", "notify", "live_trading", "auto_bet", "auto_claim", "use_site",
+                    "auto_schedule"):
             cfg[key] = _to_bool(cfg.get(key), bool(CONFIG_DEFAULTS[key]))
         cfg["claim_interval_days"] = _to_int(cfg.get("claim_interval_days"), 7, 1, 60)
         cfg["broke_threshold"] = _to_int(cfg.get("broke_threshold"), 1000, 0, 10**9)
@@ -173,6 +199,8 @@ class SkyRelief(_PluginBase):
         cfg["verify_delay"] = _to_int(cfg.get("verify_delay"), 60, 10, 900)
         cfg["verify_gain"] = _to_int(cfg.get("verify_gain"), 100000, 1, 10**9)
         cfg["verify_retries"] = _to_int(cfg.get("verify_retries"), 3, 1, 20)
+        cfg["auto_retry_minutes"] = _to_int(cfg.get("auto_retry_minutes"), 30, 0, 720)
+        cfg["auto_retry_max"] = _to_int(cfg.get("auto_retry_max"), 3, 0, 20)
         for key in ("last_claim_time", "claim_body", "cookie", "proxy", "cron", "site_id"):
             cfg[key] = str(cfg.get(key) or "").strip()
         cfg["claim_body"] = cfg["claim_body"] or CONFIG_DEFAULTS["claim_body"]
@@ -333,6 +361,19 @@ class SkyRelief(_PluginBase):
             "base_url": (self._auth or {}).get("base_url") or "",
         }
 
+    def _remember_claim_time(self, stamp: str) -> None:
+        """到账确认后把「上次领取时间」改成当前时间，并写回配置（表单里能直接看到）。"""
+        stamp = str(stamp or "").strip()
+        if not stamp:
+            return
+        self._config["last_claim_time"] = stamp
+        try:
+            self.update_config(dict(self._config))
+        except Exception as error:  # noqa: BLE001 - 配置回写失败不影响流程
+            logger.warning(f"HDSky 救济金：回写上次领取时间失败 {type(error).__name__}: {error}")
+        logger.info(f"HDSky 救济金：上次领取时间已更新为 {stamp}，"
+                    f"下次可领 {_next_due_text(stamp, self._config)}")
+
     # ---------------- 通知 ----------------
 
     def _notify(self, title: str, text: str) -> None:
@@ -369,7 +410,16 @@ class SkyRelief(_PluginBase):
         }]
 
     def _cron_run(self) -> None:
-        self._start_flow("定时")
+        """兜底巡检：只做到点判断，未到点不读站点、不改状态。"""
+        if not self._worker:
+            return
+        try:
+            started = self._worker.maybe_auto_start("定时巡检")
+        except Exception as error:  # noqa: BLE001 - 调度器里别抛异常
+            logger.warning(f"HDSky 救济金：巡检失败 {type(error).__name__}: {error}")
+            return
+        if started:
+            logger.info("HDSky 救济金：巡检命中到期点，流程已启动")
 
     @staticmethod
     def get_command() -> list[dict[str, Any]]:
@@ -579,6 +629,7 @@ class SkyRelief(_PluginBase):
             f"魔力：{_num(snapshot.get('bonus'))}",
             f"上次领取：{snapshot.get('last_claim') or '未记录'}",
             f"下次可领：{snapshot.get('due_at') or '未知'}",
+            f"下次检测：{_next_check_text(snapshot)}",
             f"已下注：{snapshot.get('rounds') or 0} 轮",
         ]
         if snapshot.get("message"):
@@ -649,7 +700,8 @@ class SkyRelief(_PluginBase):
                 self._card("资格判定", "mdi-calendar-clock", [
                     {"component": "VRow", "content": [
                         self._text("last_claim_time", "上次申请/领取时间", 6, 4,
-                                   "可粘贴整段「上次申请时间 2026-12-08 10:48:24」，留空则用插件记录的时间",
+                                   "可粘贴整段「上次申请时间 2026-12-08 10:48:24」；领取成功后会自动改写为到账时间，"
+                                   "留空则用插件记录的时间",
                                    placeholder="2026-12-08 10:48:24"),
                         self._text("claim_interval_days", "领取间隔（天）", 3, 2, type="number"),
                         self._text("broke_threshold", "空号阈值（魔力 ≤ 此值）", 3, 2, type="number"),
@@ -694,11 +746,24 @@ class SkyRelief(_PluginBase):
                 ]),
                 self._card("定时", "mdi-clock-outline", [
                     {"component": "VRow", "content": [
-                        self._text("cron", "执行周期", 6, 4, "默认每天 09:15 检测一次"),
+                        self._switch("auto_schedule", "到点自动开跑", 4, 3,
+                                     "按「上次领取时间 + 间隔天数」的同一时刻启动，误差 ≤2 秒",
+                                     color="success"),
+                        self._text("auto_retry_minutes", "失败重试间隔（分钟）", 4, 3,
+                                   "0 表示失败后立刻重试", type="number"),
+                        self._text("auto_retry_max", "最多自动重试次数", 4, 3,
+                                   "同一到期窗口内的上限，0 表示不自动重试", type="number"),
+                    ]},
+                    {"component": "VRow", "content": [
+                        self._text("cron", "巡检周期（兜底）", 6, 4,
+                                   "默认每 5 分钟醒一次，只在已到点时才真正读站点"),
                     ]},
                     {"component": "VAlert", "props": {
                         "type": "info", "variant": "tonal",
-                        "text": "定时只负责把流程拉起来；流程内部的等待（等开奖、领取后等 1 分钟核对）由插件自己控节奏。",
+                        "text": "到点自动开跑：填「上次申请时间 2026-12-08 10:48:24」、间隔 7 天，"
+                                "插件就在 2026-12-15 10:48:24 之后启动流程（读魔力 → 决定下注或领取）。"
+                                "没到点不读站点、不写日志、不改状态；领取成功后上次领取时间会自动改成到账时间，"
+                                "检测点顺延一周。",
                     }},
                 ]),
             ],
@@ -775,7 +840,8 @@ class SkyRelief(_PluginBase):
         text = str(snapshot.get("message") or PHASE_TEXT.get(phase, "空闲"))
         detail = (f"魔力 {_num(snapshot.get('bonus'))}　"
                   f"上次领取 {snapshot.get('last_claim') or '未记录'}　"
-                  f"下次可领 {snapshot.get('due_at') or '未知'}")
+                  f"下次可领 {snapshot.get('due_at') or '未知'}　"
+                  f"下次检测 {_next_check_text(snapshot)}")
         return {
             "component": "VCard",
             "props": {"variant": "tonal", "color": color, "class": "mb-3"},
@@ -819,7 +885,10 @@ class SkyRelief(_PluginBase):
             f"自动下注 {'开' if self._auto_bet else '关'} · 自动领取 {'开' if self._auto_claim else '关'} · "
             f"领取后 {self._config.get('verify_delay')}s 核对（≥{_num(self._config.get('verify_gain'))} 算到账）",
             f"救济金主题 #{self._config.get('claim_topic_id')} · 回帖「{self._config.get('claim_body')}」",
-            f"凭证来源：{self._auth_info().get('source')} · 定时 {self._config.get('cron')}",
+            f"到点自动开跑 {'开' if _to_bool(self._config.get('auto_schedule'), True) else '关'} · "
+            f"失败重试 {self._config.get('auto_retry_minutes')} 分钟 × {self._config.get('auto_retry_max')} 次 · "
+            f"巡检 {self._config.get('cron')}",
+            f"凭证来源：{self._auth_info().get('source')}",
         ]
         return self._card("当前配置", "mdi-tune", [
             {"component": "div", "props": {"class": "text-body-2"},
@@ -903,11 +972,13 @@ class SkyRelief(_PluginBase):
                 "content": [
                     {"component": "VCardTitle", "text": f"{headline} · 魔力 {_num(snapshot.get('bonus'))}"},
                     {"component": "VCardText", "props": {"class": "text-caption"},
-                     "text": str(snapshot.get("message") or "等待下一次检测")},
+                     "text": (f"{snapshot.get('message') or '等待下一次检测'}"
+                              f"　|　下次检测 {_next_check_text(snapshot)}"
+                              f"　|　下次可领 {snapshot.get('due_at') or '未知'}")},
                 ],
             },
             {"component": "VRow", "content": [
-                self._metric("下次可领", snapshot.get("due_at") or "未知", "mdi-calendar-clock",
+                self._metric("下次检测", _next_check_text(snapshot), "mdi-calendar-clock",
                              "success" if due_passed else "secondary"),
                 self._metric("空号", "是" if broke else "否", "mdi-water-off",
                              "warning" if broke else "secondary"),

@@ -65,6 +65,15 @@ def parse_time(value: Any) -> Optional[datetime]:
     return parse_time(match.group(1))
 
 
+def _truthy(value: Any, default: bool = False) -> bool:
+    """开关兼容宿主的 bool / "true" / 1 / "on"。"""
+    if value is None or value == "":
+        return default
+    if isinstance(value, str):
+        return value.strip().lower() in {"1", "true", "yes", "on", "是", "开"}
+    return bool(value)
+
+
 class FlowWorker(threading.Thread):
     """一个线程跑完整流程，每次 tick 只走一步。"""
 
@@ -75,11 +84,14 @@ class FlowWorker(threading.Thread):
         notifier: Optional[Callable[[str, str], None]] = None,
         client_factory: Optional[Callable[[dict[str, Any]], HdskyClient]] = None,
         clock: Callable[[], float] = time.time,
+        on_claimed: Optional[Callable[[str], None]] = None,
     ) -> None:
         super().__init__(name="SkyReliefFlow", daemon=True)
         self._store = store
         self._config_provider = config_provider
         self._notify = notifier or (lambda title, text: None)
+        # 到账确认后回调，让插件把「上次领取时间」写回去
+        self._on_claimed = on_claimed or (lambda stamp: None)
         self._client_factory = client_factory or (
             lambda config: HdskyClient(
                 cookie=str(config.get("cookie") or ""),
@@ -95,15 +107,14 @@ class FlowWorker(threading.Thread):
         self._client: Optional[HdskyClient] = None
         self._client_key: Optional[tuple] = None
         self._waiting_logged = ""
+        # 去重用的日志标记：同一个原因只记一次，别在等点的日子里刷屏
+        self._logged: dict[str, str] = {}
 
     # ---------------- 线程循环 ----------------
 
     def run(self) -> None:  # pragma: no cover - 线程入口
         while not self._stop_event.is_set():
-            try:
-                self.tick()
-            except Exception as error:  # noqa: BLE001 - 任何异常都转成流程失败
-                self._fail(f"{type(error).__name__}: {error}")
+            self.tick()
             self._stop_event.wait(2.0)
 
     def stop_worker(self) -> None:
@@ -113,34 +124,104 @@ class FlowWorker(threading.Thread):
     def tick(self) -> None:
         state = self._store.state()
         if not state.get("running"):
+            # 空闲时只做到点判断，未到点既不读站点也不改状态
+            try:
+                self.maybe_auto_start()
+            except Exception as error:  # noqa: BLE001 - 自启失败别让线程退出
+                self._fail(f"{type(error).__name__}: {error}")
             return
         now = self._clock()
         if now < self._wait_until:
             return
 
         phase = state.get("phase")
-        if phase == "checking":
-            self._step_check(state)
-        elif phase == "betting":
-            self._step_bet(state)
-        elif phase == "waiting_result":
-            self._step_wait(state)
-        elif phase == "claiming":
-            self._step_claim(state)
-        elif phase == "verifying":
-            self._step_verify(state)
+        try:
+            if phase == "checking":
+                self._step_check(state)
+            elif phase == "betting":
+                self._step_bet(state)
+            elif phase == "waiting_result":
+                self._step_wait(state)
+            elif phase == "claiming":
+                self._step_claim(state)
+            elif phase == "verifying":
+                self._step_verify(state)
+        except Exception as error:  # noqa: BLE001 - 任何异常都转成流程失败，别让线程带崩
+            self._fail(f"{type(error).__name__}: {error}")
         # await_bet / await_confirm 等人工，done / error 已经结束
 
     # ---------------- 对外操作 ----------------
 
     def start_flow(self, reason: str = "手动") -> dict[str, Any]:
         with self._lock:
+            previous = self._store.state()
+            due_key = self._due_key(previous)
             state = self._store.reset_state(running=True, phase="checking", message="开始检查资格")
-            state = self._store.update_state(reason=reason, error="")
+            changes: dict[str, Any] = {"reason": reason, "error": ""}
+            # 上次领取时间是跨流程的基准，别被 reset_state 抹掉
+            if previous.get("last_claim"):
+                changes["last_claim"] = previous["last_claim"]
+            # 记录本窗口已消费，避免手动停止/出错后在同一个到期点上反复自启
+            if due_key:
+                changes["auto_due"] = due_key
+            state = self._store.update_state(**changes)
             self._wait_until = 0.0
             self._waiting_logged = ""
         self._store.log("info", f"[{reason}] 流程启动")
         return state
+
+    def maybe_auto_start(self, reason: str = "定时到点") -> Optional[dict[str, Any]]:
+        """到点才开跑：只在「上次领取 + 间隔」之后启动，tick 每 2s 对齐，误差不超过 2s。"""
+        with self._lock:
+            state = self._store.state()
+            if state.get("running"):
+                return None
+            config = self._config()
+            if not _truthy(config.get("enabled")) or not _truthy(config.get("auto_schedule")):
+                return None
+            if not str(config.get("cookie") or "").strip():
+                self._log_once("no-cookie", "没有 Cookie，到点也无法检测")
+                return None
+
+            last_claim = self._effective_last_claim(config, state)
+            due_at = self._due_at(last_claim, config)
+            if due_at is None:
+                self._log_once(
+                    "no-baseline",
+                    "还没有上次领取时间，无法推算下次检测点；请填「上次申请时间」或手动点「开始流程」",
+                )
+                return None
+
+            now = datetime.now()
+            if now < due_at:
+                return None
+
+            key = fmt_time(due_at)
+            consumed = str(state.get("auto_due") or "") == key
+            if consumed:
+                retries = int(state.get("auto_retries") or 0)
+                retry_at = parse_time(state.get("auto_retry_at"))
+                if retry_at is not None and now < retry_at:
+                    return None
+                if retries <= 0:
+                    # 这一窗口已经跑过且没失败（成功 / 手动停止），不再自启
+                    return None
+                cap = max(0, int(config.get("auto_retry_max") or 0))
+                if retries >= cap:
+                    self._log_once(f"retry-cap:{key}",
+                                   f"{key} 这一轮已失败重试 {cap} 次，等下次到期再试")
+                    return None
+                reason = f"{reason}重试"
+
+            retries = int(state.get("auto_retries") or 0) if consumed else 0
+            new_state = self.start_flow(reason)
+            if retries:
+                new_state = self._store.update_state(auto_retries=retries)
+            self._store.log(
+                "info",
+                f"到点检测：上次领取 {fmt_time(last_claim)}，到期 {key}，现在 {fmt_time(now)}",
+            )
+            return new_state
 
     def stop(self, reason: str = "手动停止") -> dict[str, Any]:
         with self._lock:
@@ -175,17 +256,29 @@ class FlowWorker(threading.Thread):
         last_claim = self._effective_last_claim(config, state)
         due_at = self._due_at(last_claim, config)
         timeout_at = self._verify_next_at(state)
+        now = datetime.now()
+        due_passed = bool(due_at and now >= due_at)
+        auto_schedule = _truthy(config.get("auto_schedule"), True)
+        next_check = ""
+        if auto_schedule:
+            if due_at and not due_passed:
+                next_check = fmt_time(due_at)
+            elif parse_time(state.get("auto_retry_at")):
+                next_check = str(state.get("auto_retry_at"))
         return {
             **state,
             "phase_text": PHASE_TEXT.get(str(state.get("phase") or "idle"), "空闲"),
             "last_claim": last_claim.strftime(TIME_FMT) if last_claim else "",
             "due_at": due_at.strftime(TIME_FMT) if due_at else "",
-            "due_passed": bool(due_at and datetime.now() >= due_at),
+            "due_passed": due_passed,
+            "next_check_at": next_check,
             "verify_at": timeout_at or "",
             "threshold": int(config.get("broke_threshold") or 1000),
             "bet_amount": int(config.get("bet_amount") or 100000),
             "auto_bet": bool(config.get("auto_bet")),
             "auto_claim": bool(config.get("auto_claim")),
+            "auto_schedule": auto_schedule,
+            "auto_retries": int(state.get("auto_retries") or 0),
             "live": bool(config.get("live_trading")),
         }
 
@@ -417,6 +510,11 @@ class FlowWorker(threading.Thread):
                 verify={**verify, "checks": checks, "gained": gained, "result": "granted"},
                 message=f"救济金已到账：魔力 +{int(gained):,}",
             )
+            # 领取成功 → 上次领取时间改成现在，下次可领 = 现在 + 间隔
+            try:
+                self._on_claimed(stamp)
+            except Exception as error:  # noqa: BLE001 - 回写失败不影响已到账的事实
+                self._store.log("warning", f"回写上次领取时间失败：{type(error).__name__}: {error}")
             self._store.log("info", f"核对发放：魔力 {int(base):,} → {int(bonus):,}（+{int(gained):,}）")
             self._finish("done", "claimed",
                          f"救济金已到账，魔力 +{int(gained):,}，下次可领 "
@@ -483,6 +581,13 @@ class FlowWorker(threading.Thread):
             phase="error", running=False, finished_at=now_text(), error=str(message)[:400],
             message=str(message)[:400],
         )
+        # 自动流程失败后按退避重试：别在同一个到期窗口里空转，也别一直不重试
+        retry_minutes = max(0, int(self._config().get("auto_retry_minutes") or 0))
+        self._store.update_state(
+            auto_retries=int(self._store.state().get("auto_retries") or 0) + 1,
+            auto_retry_at=fmt_time(datetime.now() + timedelta(minutes=retry_minutes))
+            if retry_minutes else "",
+        )
         self._store.log("error", f"流程失败：{message}")
         self.close_client()
         self._notify("救济金 · 流程失败", str(message))
@@ -505,6 +610,20 @@ class FlowWorker(threading.Thread):
             return None
         days = max(1, int(config.get("claim_interval_days") or 7))
         return last_claim + timedelta(days=days)
+
+    def _due_key(self, state: dict[str, Any], config: Optional[dict[str, Any]] = None) -> str:
+        """到期窗口的标识：已过点返回那一刻的时间串，未到点返回空。"""
+        config = config if config is not None else self._config()
+        due_at = self._due_at(self._effective_last_claim(config, state), config)
+        if due_at is None or datetime.now() < due_at:
+            return ""
+        return fmt_time(due_at)
+
+    def _log_once(self, tag: str, message: str) -> None:
+        if self._logged.get(tag) == message:
+            return
+        self._logged[tag] = message
+        self._store.log("info", message)
 
     @staticmethod
     def _verify_next_at(state: dict[str, Any]) -> str:
