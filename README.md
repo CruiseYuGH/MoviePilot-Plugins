@@ -8,6 +8,7 @@
 
 | 插件 ID | 名称 | 版本 | 说明 |
 | --- | --- | --- | --- |
+| `CrabPTDaily` | 蟹黄堡每日任务 | 1.0.0 | 每天自动完成蟹黄堡（mr.crabpt.vip）的随机签到、每日拼手气红包与积分抽奖，先查状态再动手，可设保留积分；首页仪表板看当日战果。 |
 | `HdskyDice` | HDSky 掷骰子 | 1.1.1 | 跟随 HDSky 掷骰子轮次抓开奖，统计位置点数与形态分布，支持自动下注队列与收益结算。Cookie / UA / 代理从站点管理读取，默认模拟模式。 |
 
 ## 目录结构
@@ -15,14 +16,20 @@
 ```text
 MoviePilot-Plugins/
 ├── plugins.v3/
-│   └── hdskydice/          # 插件源码，目录名 = 主类名小写
-│       ├── __init__.py     # HdskyDice 主类：生命周期 / 表单 / 详情页 / 仪表板 / API
-│       ├── engine.py       # 轮次状态机 + 下注队列
-│       ├── analytics.py    # 统计与收益结算
-│       ├── client.py       # 论坛页面解析与回帖
-│       ├── store.py        # 数据持久化
-│       └── README.md       # 插件使用说明
-├── tests/v3/hdskydice/     # 单测（不放进插件目录，插件会整目录下发）
+│   ├── hdskydice/          # 插件源码，目录名 = 主类名小写
+│   │   ├── __init__.py     # HdskyDice 主类：生命周期 / 表单 / 详情页 / 仪表板 / API
+│   │   ├── engine.py       # 轮次状态机 + 下注队列
+│   │   ├── analytics.py    # 统计与收益结算
+│   │   ├── client.py       # 论坛页面解析与回帖
+│   │   ├── store.py        # 数据持久化
+│   │   └── README.md       # 插件使用说明
+│   └── crabptdaily/        # 蟹黄堡每日任务
+│       ├── __init__.py     # CrabPTDaily 主类
+│       ├── client.py       # /prod-api 客户端（登录、签到、红包、抽奖）
+│       ├── tasks.py        # 三项任务的编排与跳过条件
+│       ├── store.py        # token / 当日状态 / 流水
+│       └── README.md
+├── tests/v3/               # 单测（不放进插件目录，插件会整目录下发）
 ├── icons/                  # 插件图标
 ├── package.v3.json         # 市场索引
 └── pytest.ini

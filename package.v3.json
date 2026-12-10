@@ -1,4 +1,19 @@
 {
+  "CrabPTDaily": {
+    "name": "蟹黄堡每日任务",
+    "description": "每天自动完成蟹黄堡（mr.crabpt.vip）的随机签到、每日拼手气红包与积分抽奖，带前置状态检查与积分保护，首页仪表板可看当日战果。",
+    "labels": "站点,签到,积分",
+    "version": "1.0.0",
+    "icon": "Moviepilot_A.png",
+    "author": "CruiseYu",
+    "level": 1,
+    "system_version": ">=3.0.0",
+    "history": {
+      "v1.0.0": "首版：账号密码登录 mr.crabpt.vip 并缓存 JWT，过期自动重登；每天按 cron 执行随机签到（可切固定）、每日拼手气红包、积分抽奖（默认按今日剩余次数抽满，可设保留积分）；三项均先查状态再动手，已签/已领/次数用完自动跳过；详情页按钮 + 今日概览 + 抽奖明细 + 执行记录，首页仪表板显示积分与当日战果，支持 /蟹堡 远程命令与结果推送。"
+    },
+    "plugin_readme": "https://raw.githubusercontent.com/CruiseYuGH/MoviePilot-Plugins/main/plugins.v3/crabptdaily/README.md",
+    "release": true
+  },
   "HdskyDice": {
     "name": "HDSky 掷骰子",
     "description": "跟随 HDSky 掷骰子轮次自动抓开奖结果，统计位置点数与形态分布，支持固定/递增/倍注的自动下注队列与收益结算。Cookie/UA/代理优先从站点管理读取。默认模拟模式。",
